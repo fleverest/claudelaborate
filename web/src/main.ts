@@ -115,6 +115,25 @@ async function render(ctx: AppContext): Promise<void> {
     let record = await ctx.app.getRoom(route.room);
     if (!record) {
       // Opened from a link: remember the room and wait to be added.
+      if (!route.genesis) {
+        // A bare room ID gives nothing to check the room against: the server could show any room it liked.
+        replace(
+          main,
+          h(
+            "section",
+            null,
+            h("h1", { tabindex: -1 }, "This link is incomplete"),
+            h(
+              "p",
+              { class: "warn", role: "alert" },
+              "This link has a room ID but not the room's fingerprint, so this app cannot check that the server shows you the room your contact meant. It was not opened.",
+            ),
+            h("p", null, "Ask whoever sent it for the full link. In their room it is under “Room link and local name”, and looks like …/#/r/<room>.<fingerprint>."),
+            h("p", null, h("a", { href: "#/" }, "Go to your rooms")),
+          ),
+        );
+        return;
+      }
       record = { room: route.room, label: "", addedAt: Date.now(), status: "pending", lastOpenedAt: Date.now(), genesis: route.genesis };
       await ctx.app.putRoom(record);
     } else if (route.genesis && !record.genesis && record.status === "pending") {
@@ -538,6 +557,16 @@ async function settings(ctx: AppContext): Promise<HTMLElement> {
   );
 
   // Storage.
+  const preferences = await ctx.app.getPreferences();
+  const keepHistory = h("input", { type: "checkbox", id: "keep-history", checked: preferences.keepHistory });
+  const historyMsg = h("span", { role: "status" });
+  keepHistory.addEventListener("change", async () => {
+    await ctx.app.setPreferences({ ...preferences, keepHistory: keepHistory.checked });
+    preferences.keepHistory = keepHistory.checked;
+    historyMsg.textContent = keepHistory.checked
+      ? " Messages you receive from now on are kept on this device."
+      : " Stored messages were deleted. From now on messages stay in memory only and are gone when you close or reload this page.";
+  });
   const persisted = await (navigator.storage?.persisted?.().catch(() => false) ?? Promise.resolve(false));
   const storageMsg = h("span", { role: "status" });
   sections.push(
@@ -573,6 +602,19 @@ async function settings(ctx: AppContext): Promise<HTMLElement> {
         "p",
         null,
         "Stored here: your identity (private keys as non-extractable browser keys), your encrypted backup, room keys (also non-extractable), nicknames, room names, and the messages you have received, decrypted. Anyone with access to this browser profile can read those messages.",
+      ),
+      h(
+        "p",
+        null,
+        keepHistory,
+        " ",
+        h("label", { for: "keep-history" }, "Keep decrypted messages on this device"),
+        historyMsg,
+      ),
+      h(
+        "p",
+        { class: "hint" },
+        "Turn this off if others can get at this browser profile. Messages are then held in memory only. They cannot be fetched again later: the server keeps only ciphertext, and this device accepts each message once.",
       ),
       dangerZone(ctx),
     ),

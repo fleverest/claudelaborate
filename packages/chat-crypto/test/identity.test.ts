@@ -179,7 +179,10 @@ describe("auth response (§7)", () => {
     const { identity } = await generateIdentity();
     const nonce = crypto.getRandomValues(new Uint8Array(32));
     const bytes = authResponse({ nonce, roomId: null, pub: identity.ed25519Pub, host: "a.example" });
-    expect(bytes.length).toBe(83 + 9);
+    expect(bytes.length).toBe(84 + 9);
+    expect(bytes[82]).toBe(0); // flags: not creating
+    expect(authResponse({ nonce, roomId: null, pub: identity.ed25519Pub, host: "a.example", create: true })[82]).toBe(1);
+    expect(await verifyAuthResponse(await signAuthResponse(identity, { nonce, roomId: null, host: "a.example" }), { nonce, roomId: null, pub: identity.ed25519Pub, host: "a.example", create: true })).toBe(false);
     expect(bytes.subarray(34, 50).every((x) => x === 0)).toBe(true);
     const sig = await signAuthResponse(identity, { nonce, roomId: null, host: "a.example" });
     expect(await verifyAuthResponse(sig, { nonce, roomId: null, pub: identity.ed25519Pub, host: "a.example" })).toBe(true);

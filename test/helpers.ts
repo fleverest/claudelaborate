@@ -82,9 +82,9 @@ export function newRoom(): RoomRef {
 export const stubFor = (room: RoomRef): DurableObjectStub<Room> => env.ROOM.get(env.ROOM.idFromName(room.id));
 
 /** The bytes signed to authenticate, SPEC.md §7. */
-export function authBody(nonce: Uint8Array, room: Uint8Array, pub: Uint8Array, host = HOST): Bytes {
+export function authBody(nonce: Uint8Array, room: Uint8Array, pub: Uint8Array, host = HOST, create = false): Bytes {
   const hostBytes = new TextEncoder().encode(host);
-  return cat(Uint8Array.of(1, 4), nonce, room, pub, Uint8Array.of(hostBytes.length), hostBytes);
+  return cat(Uint8Array.of(1, 4), nonce, room, pub, Uint8Array.of(create ? 1 : 0, hostBytes.length), hostBytes);
 }
 
 export interface EntryFields {
@@ -97,6 +97,9 @@ export interface EntryFields {
   keyCommit: Uint8Array;
   subject?: Uint8Array;
   role?: number;
+  /** `H(bundle)` of the subject, for GENESIS and ADD. */
+  bundleHash?: Uint8Array;
+  createdAt?: number;
 }
 
 /** A signed membership log entry, SPEC.md §6.1. */
@@ -108,11 +111,12 @@ export async function buildEntry(fields: EntryFields): Promise<Bytes> {
     fields.prevHash,
     Uint8Array.of(fields.op),
     fields.signer.pub,
-    u64(Date.now()),
+    u64(fields.createdAt ?? Date.now()),
     u32(fields.epoch),
     fields.keyCommit,
     fields.subject ?? ZERO32,
     Uint8Array.of(fields.role ?? 0),
+    fields.bundleHash ?? ZERO32,
   );
   return cat(body, await fields.signer.sign(body));
 }
@@ -127,6 +131,9 @@ export interface EnvelopeOptions {
   ciphertextBytes?: number;
   version?: number;
   type?: number;
+  /** Hash of the newest log entry the sender has seen; the server requires its own head. */
+  logHead?: Uint8Array;
+  sentAt?: number;
 }
 
 /** A signed message envelope, SPEC.md §4.1, with random bytes for ciphertext. */
@@ -141,7 +148,8 @@ export async function buildEnvelope(
     room,
     u32(epoch),
     options.claimedSender ?? signer.pub,
-    u64(Date.now()),
+    u64(options.sentAt ?? Date.now()),
+    options.logHead ?? ZERO32,
     randomBytes(12),
     randomBytes(options.ciphertextBytes ?? 80),
   );
@@ -232,7 +240,7 @@ export async function open(room: RoomRef | string): Promise<{ client: Client; no
 export async function login(room: RoomRef, who: Identity, create = true): Promise<{ client: Client; reply: Frame }> {
   const { client, nonce } = await open(room);
   // `create` is what a client sends when it is willing to found the room; it is ignored once the room exists.
-  client.post({ t: "auth", pub: who.id, sig: b64(await who.sign(authBody(nonce, room.bytes, who.pub))), create });
+  client.post({ t: "auth", pub: who.id, sig: b64(await who.sign(authBody(nonce, room.bytes, who.pub, HOST, create))), create });
   return { client, reply: await client.next() };
 }
 
@@ -274,6 +282,7 @@ export class Chain {
     if ((op === OP.GENESIS || op === OP.ADD) && subject) after.set(subject.id, subject);
     if ((op === OP.REMOVE || op === OP.LEAVE) && subject) after.delete(subject.id);
 
+    const bundle = op === OP.GENESIS || op === OP.ADD ? subject?.bundle : undefined;
     const entry = await buildEntry({
       room: this.room.bytes,
       seq: this.seq + 1,
@@ -284,6 +293,7 @@ export class Chain {
       keyCommit,
       subject: subject?.pub,
       role,
+      bundleHash: bundle && (await sha256(bundle)),
       ...options.override,
     });
     const wraps = rotates ? [...after.values()].map((member) => buildWrap(member.pub, epoch)) : [];
@@ -294,7 +304,6 @@ export class Chain {
       this.keyCommit = keyCommit;
       this.members = after;
     };
-    const bundle = op === OP.GENESIS || op === OP.ADD ? subject?.bundle : undefined;
     return { entry, wraps, bundle, commit };
   }
 

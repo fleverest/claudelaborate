@@ -40,6 +40,8 @@ function next(state: LogState, signer: Person, op: number, fields: Partial<Entry
     keyCommit: rot ? randomBytes(32) : state.keyCommit,
     subject: op === Op.GENESIS || op === Op.LEAVE ? signer.identity.ed25519Pub : undefined,
     role: op === Op.GENESIS ? Role.ADMIN : 0,
+    // GENESIS and ADD commit to the subject's bundle; any non-zero value satisfies the verifier.
+    bundleHash: op === Op.GENESIS || op === Op.ADD ? randomBytes(32) : undefined,
     ...fields,
   });
 }
@@ -145,10 +147,10 @@ describe("membership log state machine (§6)", () => {
       sigFlip[227] ^= 1;
       await rejectsWith(applyEntry(s, sigFlip), "bad_signature");
       // signer field names alice, signature by bob
-      const forged = concat(good.subarray(0, 164), new Uint8Array(await crypto.subtle.sign("Ed25519", bob.identity.signingKey, concat(SIG_CONTEXT, good.subarray(0, 164)))));
+      const forged = concat(good.subarray(0, 196), new Uint8Array(await crypto.subtle.sign("Ed25519", bob.identity.signingKey, concat(SIG_CONTEXT, good.subarray(0, 196)))));
       await rejectsWith(applyEntry(s, forged), "bad_signature");
       // alice's own key, but no context prefix
-      const plain = concat(good.subarray(0, 164), new Uint8Array(await crypto.subtle.sign("Ed25519", alice.identity.signingKey, good.subarray(0, 164))));
+      const plain = concat(good.subarray(0, 196), new Uint8Array(await crypto.subtle.sign("Ed25519", alice.identity.signingKey, good.subarray(0, 196))));
       await rejectsWith(applyEntry(s, plain), "bad_signature");
     });
 

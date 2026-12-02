@@ -49,8 +49,8 @@ function until(controller: RoomController, predicate: () => boolean, ms = 20_000
   });
 }
 
-function open(app: AppStore, stored: StoredIdentity, room: string, create = false): RoomController {
-  return new RoomController({ app, stored, room, serverUrl: SERVER!, create, pollMs: 300, locks: null });
+function open(app: AppStore, stored: StoredIdentity, room: string, create = false, genesis: string | null = null): RoomController {
+  return new RoomController({ app, stored, room, serverUrl: SERVER!, create, genesis, pollMs: 300, locks: null });
 }
 
 const texts = (c: RoomController) =>
@@ -78,7 +78,7 @@ describe.skipIf(!SERVER)("against a live server", () => {
     const bob = await createIdentity("bob passphrase!", { iterations: 100_000 });
     await bobApp.setIdentity(bob);
     await bobApp.putRoom({ room, label: "", addedAt: 1, status: "pending", lastOpenedAt: 1 });
-    const b = open(bobApp, bob, room);
+    const b = open(bobApp, bob, room, false, a.genesis); // the link carries the room's fingerprint
     await b.open();
     expect(b.phase).toBe("waiting");
     expect(b.waitingReason).toBe("not_member");
@@ -102,11 +102,11 @@ describe.skipIf(!SERVER)("against a live server", () => {
     expect(b.timeline.some((i) => i.type === "membership" && i.op === "ADD")).toBe(true);
 
     // A member sends an unknown kind, and a message sealed under a key that is not the room key.
-    const raw = new RoomSession({ serverUrl: SERVER!, roomId: room, identity: alice.identity, reconnect: false });
+    const raw = new RoomSession({ serverUrl: SERVER!, roomId: room, genesisHash: a.genesis!, identity: alice.identity, reconnect: false });
     await raw.connect();
     await raw.sendPayload(0x7f, new Uint8Array([1, 2, 3]));
     const fake = await generateRoomKey(raw.roomId, raw.epoch);
-    const forged = await sealMessage({ identity: alice.identity, roomKey: fake, kind: 1, body: new TextEncoder().encode("forged"), parent: new Uint8Array(16) });
+    const forged = await sealMessage({ identity: alice.identity, roomKey: fake, kind: 1, body: new TextEncoder().encode("forged"), parent: new Uint8Array(16), logHead: raw.logState.headHash });
     await (raw as any).request({ t: "send", env: b64u(forged.envelope) }, async (frame: unknown) => frame);
     raw.close();
     await until(b, () => b.timeline.some((i) => i.type === "message" && !i.supported) && b.timeline.some((i) => i.type === "rejected"));
@@ -135,7 +135,7 @@ describe.skipIf(!SERVER)("against a live server", () => {
     const newApp = await browser();
     const restored = await importBackup(bob.backup!, "bob passphrase!");
     await newApp.setIdentity(restored);
-    const b3 = open(newApp, restored, room);
+    const b3 = open(newApp, restored, room, false, a.genesis);
     await b3.open();
     expect(b3.phase).toBe("ready");
     // Every message from epochs he was a member of is readable again (wraps are re-sent).
@@ -160,7 +160,7 @@ describe.skipIf(!SERVER)("against a live server", () => {
     await c.addMember(info.bytes, info.id, 1);
     await c.sendText("hello agent");
 
-    await agentCli(home, "send", "hello browser", "--server", SERVER!, "--room", room);
+    await agentCli(home, "send", "hello browser", "--server", SERVER!, "--room", `${room}.${c.genesis}`);
     await until(c, () => texts(c).includes("hello browser"));
     const fromAgent = c.timeline.find((i) => i.type === "message" && i.text === "hello browser");
     expect(fromAgent && fromAgent.type === "message" && fromAgent.sender).toBe(info.id);
@@ -171,7 +171,7 @@ describe.skipIf(!SERVER)("against a live server", () => {
     const app = await browser();
     const me = await createIdentity(null);
     await app.setIdentity(me);
-    const c = open(app, me, newRoomId());
+    const c = open(app, me, newRoomId(), false, b64u(crypto.getRandomValues(new Uint8Array(32))));
     await c.open();
     expect(c.phase).toBe("waiting");
     expect(c.waitingReason).toBe("no_room");

@@ -5,7 +5,7 @@
 import { copyFile, mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { newRoomId } from "chat-client";
+import { formatRoomRef, newRoomId } from "chat-client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Agent, createKeyFile, FileStore, type IncomingMessage } from "../src/index.js";
 import { main } from "../src/cli.js";
@@ -42,8 +42,10 @@ describe("Agent SDK", () => {
     const [homeA, homeB] = await Promise.all([home(), home()]);
     const roomId = newRoomId();
     const a = await Agent.open({ home: homeA, serverUrl: server.url, roomId, session: fast });
+    // Joiners name the room by its full reference; the creator's session knows the genesis hash once created.
+    const ref = () => formatRoomRef(roomId, a.session.genesisHash);
     await a.create();
-    const b0 = await Agent.open({ home: homeB, serverUrl: server.url, roomId, session: fast });
+    const b0 = await Agent.open({ home: homeB, serverUrl: server.url, roomId: ref(), session: fast });
     await a.addMember(b0.me.bundleText, { expectedId: b0.id });
     await a.send("before b joined (b was added without history... but after its ADD)");
 
@@ -77,7 +79,7 @@ describe("Agent SDK", () => {
     expect((await stat(join(homeB, "state", "rooms", stateFiles[0]))).mode & 0o777).toBe(0o600);
 
     await a.send("while b was offline");
-    const b1 = await Agent.open({ home: homeB, serverUrl: server.url, roomId, session: fast, deliverHistory: true });
+    const b1 = await Agent.open({ home: homeB, serverUrl: server.url, roomId: ref(), session: fast, deliverHistory: true });
     const replayed: IncomingMessage[] = [];
     b1.onMessage((m) => void replayed.push(m));
     await b1.connect();
@@ -108,9 +110,11 @@ describe("removal (SDK)", () => {
     const [homeA, homeB, homeC] = await Promise.all([home(), home(), home()]);
     const roomId = newRoomId();
     const a = await Agent.open({ home: homeA, serverUrl: server.url, roomId, session: fast });
+    // Joiners name the room by its full reference; the creator's session knows the genesis hash once created.
+    const ref = () => formatRoomRef(roomId, a.session.genesisHash);
     await a.create();
-    const b = await Agent.open({ home: homeB, serverUrl: server.url, roomId, session: fast });
-    const c = await Agent.open({ home: homeC, serverUrl: server.url, roomId, session: fast });
+    const b = await Agent.open({ home: homeB, serverUrl: server.url, roomId: ref(), session: fast });
+    const c = await Agent.open({ home: homeC, serverUrl: server.url, roomId: ref(), session: fast });
     await a.addMember(b.me.bundleText);
     await a.addMember(c.me.bundleText);
     const seenByB: IncomingMessage[] = [];
@@ -136,11 +140,11 @@ describe("removal (SDK)", () => {
     // The removed agent's file still holds its old keys; the server no longer admits it.
     const bKeys = await new FileStore(join(homeB, "state"), roomId, b.me.stateKey).getRoomKeys();
     expect(bKeys.map((k) => k.epoch).sort()).toEqual([2, 3]);
-    const b2 = await Agent.open({ home: homeB, serverUrl: server.url, roomId, session: fast });
+    const b2 = await Agent.open({ home: homeB, serverUrl: server.url, roomId: ref(), session: fast });
     await expect(b2.connect()).rejects.toMatchObject({ code: "not_member" });
 
     // C restarts from its file: the pre-removal key is still there...
-    const c2 = await Agent.open({ home: homeC, serverUrl: server.url, roomId, session: fast });
+    const c2 = await Agent.open({ home: homeC, serverUrl: server.url, roomId: ref(), session: fast });
     await c2.connect();
     expect(c2.session.availableEpochs).toEqual([3, 4]);
     await c2.close();
@@ -151,7 +155,7 @@ describe("removal (SDK)", () => {
     const state = JSON.parse(await readFile(stateFile, "utf8"));
     await mkdir(join(homeC3, "state", "rooms"), { recursive: true });
     await writeFile(join(homeC3, "state", "rooms", `${roomId}.json`), JSON.stringify({ ...state, pinned: null, cursor: null, seen: [], bundles: {} }));
-    const c3 = await Agent.open({ home: homeC3, serverUrl: server.url, roomId, session: fast, deliverHistory: true });
+    const c3 = await Agent.open({ home: homeC3, serverUrl: server.url, roomId: ref(), session: fast, deliverHistory: true });
     const history: IncomingMessage[] = [];
     c3.onMessage((m) => void history.push(m));
     await c3.connect();
@@ -229,6 +233,8 @@ describe("CLI", () => {
     expect(left.out).toMatch(/left the room at log seq 4; it is rekey-pending/);
     // The admin's next send rotates first (REKEY at seq 5, epoch 5).
     const a = await Agent.open({ home: homeA, serverUrl: server.url, roomId, session: fast });
+    // Joiners name the room by its full reference; the creator's session knows the genesis hash once created.
+    const ref = () => formatRoomRef(roomId, a.session.genesisHash);
     await a.connect();
     expect(a.session.rekeyPending).toBe(true);
     const sent = await a.send("alone now");

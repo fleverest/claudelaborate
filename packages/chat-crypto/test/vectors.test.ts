@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import {
   authResponse,
   buildEntry,
+  bundleHash,
   buildKeyBundle,
   computeKeyCommit,
   decodePayload,
@@ -89,7 +90,10 @@ describe("test vectors", () => {
       keyCommit: unhex(v.derivations.key_commit_1),
       subject: alice.ed25519Pub,
       role: 2,
+      bundleHash: await bundleHash(unhex(v.key_bundle.bytes)),
     });
+    expect(hex(genesis.bundleHash)).toBe(hex(await bundleHash(unhex(v.key_bundle.bytes))));
+    expect(hex(parseEntry(unhex(v.log.add_bob)).bundleHash)).toBe(hex(await bundleHash(unhex(v.key_bundle_bob.bytes))));
     expect(hex(rebuilt)).toBe(v.log.genesis);
     expect(hex(await entryHash(rebuilt))).toBe(v.log.genesis_hash);
 
@@ -124,8 +128,10 @@ describe("test vectors", () => {
       epoch: 2,
       roomKey,
       allowedSenders: [unhex(v.alice.ed25519_pub), unhex(v.bob.ed25519_pub)],
+      isLogHeadAcceptable: (head) => hex(head) === v.log.add_bob_hash,
       isSeen: () => false,
     });
+    expect(hex(opened.logHead)).toBe(e.log_head);
     expect(new TextDecoder().decode(opened.body)).toBe(e.body_utf8);
     expect(hex(opened.parent)).toBe(e.parent);
     expect(hex(opened.msgId)).toBe(e.msg_id);
@@ -138,6 +144,8 @@ describe("test vectors", () => {
     const fields = { nonce: unhex(v.auth.nonce), roomId, host: v.auth.host };
     expect(hex(authResponse({ ...fields, pub: alice.ed25519Pub }))).toBe(v.auth.bytes);
     expect(hex(await signAuthResponse(alice, fields))).toBe(v.auth.sig);
+    expect(hex(authResponse({ ...fields, pub: alice.ed25519Pub, create: true }))).toBe(v.auth.create_bytes);
+    expect(hex(await signAuthResponse(alice, { ...fields, create: true }))).toBe(v.auth.create_sig);
   });
 
   it("fingerprint", async () => {

@@ -75,9 +75,9 @@ describe("wrap records (§5.3)", () => {
   it("keepRaw returns the bytes; withoutRaw drops them; both decrypt the same messages", async () => {
     const k = await unwrapRoomKey(await wrapTo(bob), { ...opts(bob), keepRaw: true });
     expect(k.raw).toEqual(key.raw);
-    const sealed = await sealMessage({ identity: bob.identity, roomKey: withoutRaw(k), kind: 1, body: new Uint8Array(3), parent: new Uint8Array(16) });
+    const sealed = await sealMessage({ identity: bob.identity, roomKey: withoutRaw(k), kind: 1, body: new Uint8Array(3), parent: new Uint8Array(16), logHead: room.state.headHash });
     const opened = await openMessage(sealed.envelope, {
-      roomId: room.roomId, epoch: key.epoch, roomKey: key, allowedSenders: [bob.identity.ed25519Pub], isSeen: () => false,
+      roomId: room.roomId, epoch: key.epoch, roomKey: key, allowedSenders: [bob.identity.ed25519Pub], isLogHeadAcceptable: () => true, isSeen: () => false,
     });
     expect(opened.body.length).toBe(3);
   });

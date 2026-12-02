@@ -21,6 +21,7 @@ export type CryptoErrorCode =
   /** AES-GCM authentication failed. */
   | "decrypt_failed"
   /** The `msg_id` was seen before (§4.4 step 5). */
+  | "wrong_log_head"
   | "replay"
   /** The plaintext payload does not parse (§4.2). */
   | "bad_payload"

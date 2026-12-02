@@ -112,18 +112,19 @@ export function openWrap(
 export function openEnvelope(env: Uint8Array, roomKey: Uint8Array) {
   const e = Buffer.from(env);
   const signed = e.subarray(0, e.length - 64);
-  const header = e.subarray(0, 74);
+  const header = e.subarray(0, 106);
   const roomId = e.subarray(2, 18);
   const epoch = e.readUInt32BE(18);
   const sender = e.subarray(22, 54);
   if (!verifyCtx(sender, e.subarray(e.length - 64), signed)) throw new Error("bad sig");
-  const payload = gcmOpen(msgKey(roomKey, roomId, epoch, sender), e.subarray(62, 74), header, e.subarray(74, e.length - 64));
+  const payload = gcmOpen(msgKey(roomKey, roomId, epoch, sender), e.subarray(94, 106), header, e.subarray(106, e.length - 64));
   const bodyLen = payload.readUInt32BE(17);
   return {
     kind: payload[0],
     parent: payload.subarray(1, 17),
     body: payload.subarray(21, 21 + bodyLen),
     padding: payload.subarray(21 + bodyLen),
+    logHead: e.subarray(62, 94),
     msgId: sha256(signed).subarray(0, 16),
   };
 }
@@ -178,6 +179,8 @@ export function generateVectors() {
   const bundleCreatedAt = 1_760_000_000_000;
   const bundleBody = cat(Buffer.of(1, 2), alice.pub, alice.xPub, be64(bundleCreatedAt));
   const bundle = cat(bundleBody, signCtx(alice.seed, bundleBody));
+  const bobBundleBody = cat(Buffer.of(1, 2), bob.pub, bob.xPub, be64(bundleCreatedAt + 500));
+  const bobBundle = cat(bobBundleBody, signCtx(bob.seed, bobBundleBody));
 
   // Room keys and derivations.
   const roomKey1 = fixed("room-key/1", 32);
@@ -186,12 +189,13 @@ export function generateVectors() {
   const commit2 = keyCommit(roomKey2, roomId, 2);
 
   // Log: GENESIS by alice, then ADD bob as member.
-  const entry = (seq: number, prev: Uint8Array, op: number, signer: typeof alice, createdAt: number, epoch: number, commit: Uint8Array, subject: Uint8Array, role: number) => {
-    const body = cat(Buffer.of(1, 3), roomId, be32(seq), prev, Buffer.of(op), signer.pub, be64(createdAt), be32(epoch), commit, subject, Buffer.of(role));
+  const entry = (seq: number, prev: Uint8Array, op: number, signer: typeof alice, createdAt: number, epoch: number, commit: Uint8Array, subject: Uint8Array, role: number, subjectBundle: Uint8Array | null) => {
+    const bundleHash = subjectBundle ? sha256(subjectBundle) : Buffer.alloc(32);
+    const body = cat(Buffer.of(1, 3), roomId, be32(seq), prev, Buffer.of(op), signer.pub, be64(createdAt), be32(epoch), commit, subject, Buffer.of(role), bundleHash);
     return cat(body, signCtx(signer.seed, body));
   };
-  const genesis = entry(0, Buffer.alloc(32), 1, alice, 1_760_000_001_000, 1, commit1, alice.pub, 2);
-  const add = entry(1, sha256(genesis), 2, alice, 1_760_000_002_000, 2, commit2, bob.pub, 1);
+  const genesis = entry(0, Buffer.alloc(32), 1, alice, 1_760_000_001_000, 1, commit1, alice.pub, 2, bundle);
+  const add = entry(1, sha256(genesis), 2, alice, 1_760_000_002_000, 2, commit2, bob.pub, 1, bobBundle);
 
   // Wrap of epoch 2's key to bob, uploaded with the ADD signed by alice.
   const ephPriv = fixed("ephemeral", 32);
@@ -208,7 +212,8 @@ export function generateVectors() {
   const pl = payload(0x01, parent, body);
   const sentAt = 1_760_000_003_000;
   const envNonce = fixed("envelope-nonce", 12);
-  const header = cat(Buffer.of(1, 1), roomId, be32(2), bob.pub, be64(sentAt), envNonce);
+  const logHead = sha256(add); // bob had verified the log up to his own ADD
+  const header = cat(Buffer.of(1, 1), roomId, be32(2), bob.pub, be64(sentAt), logHead, envNonce);
   const mk = msgKey(roomKey2, roomId, 2, bob.pub);
   const signedEnv = cat(header, gcmSeal(mk, envNonce, header, pl));
   const envelope = cat(signedEnv, signCtx(bob.seed, signedEnv));
@@ -216,7 +221,8 @@ export function generateVectors() {
   // Auth response.
   const authNonce = fixed("auth-nonce", 32);
   const host = "chat.example.com:8443";
-  const authBytes = cat(Buffer.of(1, 4), authNonce, roomId, alice.pub, Buffer.of(host.length), ascii(host));
+  const authBytes = cat(Buffer.of(1, 4), authNonce, roomId, alice.pub, Buffer.of(0, host.length), ascii(host));
+  const authCreateBytes = cat(Buffer.of(1, 4), authNonce, roomId, alice.pub, Buffer.of(1, host.length), ascii(host));
 
   // Fingerprint and backup.
   const fp = fingerprint(alice.pub);
@@ -240,6 +246,7 @@ export function generateVectors() {
     room_id: hex(roomId),
     signature,
     key_bundle: { created_at: bundleCreatedAt, bytes: hex(bundle) },
+    key_bundle_bob: { created_at: bundleCreatedAt + 500, bytes: hex(bobBundle) },
     derivations: {
       room_key_1: hex(roomKey1),
       key_commit_1: hex(commit1),
@@ -269,12 +276,20 @@ export function generateVectors() {
       body_utf8: body.toString("utf8"),
       payload: hex(pl),
       sent_at: sentAt,
+      log_head: hex(logHead),
       nonce: hex(envNonce),
       header: hex(header),
       bytes: hex(envelope),
       msg_id: hex(sha256(signedEnv).subarray(0, 16)),
     },
-    auth: { nonce: hex(authNonce), host, bytes: hex(authBytes), sig: hex(signCtx(alice.seed, authBytes)) },
+    auth: {
+      nonce: hex(authNonce),
+      host,
+      bytes: hex(authBytes),
+      sig: hex(signCtx(alice.seed, authBytes)),
+      create_bytes: hex(authCreateBytes),
+      create_sig: hex(signCtx(alice.seed, authCreateBytes)),
+    },
     fingerprint: { pub: hex(alice.pub), digest10: hex(fp.digest10), text: fp.text },
     backup: {
       passphrase_nfc: passphrase,

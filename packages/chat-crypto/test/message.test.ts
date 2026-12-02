@@ -14,6 +14,7 @@ import {
   openMessage,
   randomBytes,
   sealMessage,
+  seqOfEntry,
   SIG_CONTEXT,
 } from "../src/index.js";
 import * as node from "./vectors-node.ts";
@@ -33,6 +34,7 @@ async function craft(options: {
   /** The key whose message key encrypts; defaults to the header's sender. */
   keyOwner?: Uint8Array;
   noContext?: boolean;
+  logHead?: Uint8Array;
 }): Promise<Bytes> {
   const sender = options.sender ?? options.signer.ed25519Pub;
   const epoch = new Uint8Array(4);
@@ -40,7 +42,7 @@ async function craft(options: {
   const sentAt = new Uint8Array(8);
   new DataView(sentAt.buffer).setBigUint64(0, BigInt(Date.now()));
   const nonce = randomBytes(12);
-  const header = concat(Uint8Array.of(1, 1), options.roomId ?? options.roomKey.roomId, epoch, sender, sentAt, nonce);
+  const header = concat(Uint8Array.of(1, 1), options.roomId ?? options.roomKey.roomId, epoch, sender, sentAt, options.logHead ?? room.state.headHash, nonce);
   const key = await deriveMessageKey(options.roomKey, options.keyOwner ?? sender);
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: header }, key, options.payload));
   const signed = concat(header, ct);
@@ -75,6 +77,7 @@ const expectFor = (overrides: Partial<OpenExpectations> = {}): OpenExpectations 
   epoch: room.state.epoch,
   roomKey: key,
   allowedSenders: membersAtEpochStart(room.state, room.state.epoch),
+  isLogHeadAcceptable: (head) => seqOfEntry(room.state, head) === room.state.seq,
   isSeen: () => false,
   ...overrides,
 });
@@ -117,13 +120,15 @@ describe("payload (§4.2)", () => {
 describe("seal and open (§4)", () => {
   it("round-trips, and the independent node:crypto implementation opens what we seal", async () => {
     const parent = randomBytes(16);
-    const sealed = await sealMessage({ identity: bob.identity, roomKey: key, kind: Kind.TEXT, body: text("hello ☃"), parent });
+    const sealed = await sealMessage({ identity: bob.identity, roomKey: key, kind: Kind.TEXT, body: text("hello ☃"), parent, logHead: room.state.headHash });
     const opened = await openMessage(sealed.envelope, expectFor());
     expect(new TextDecoder().decode(opened.body)).toBe("hello ☃");
     expect(opened.parent).toEqual(parent);
     expect(opened.msgId).toEqual(sealed.msgId);
     expect(opened.sender).toEqual(bob.identity.ed25519Pub);
-    expect(sealed.envelope.length).toBe(74 + 64 + 16 + 64);
+    expect(sealed.envelope.length).toBe(106 + 64 + 16 + 64);
+    expect(opened.logHead).toEqual(room.state.headHash);
+    expect(new Uint8Array(viaNodeHead(sealed.envelope))).toEqual(room.state.headHash);
 
     const viaNode = node.openEnvelope(sealed.envelope, key.raw!);
     expect(new TextDecoder().decode(viaNode.body)).toBe("hello ☃");
@@ -132,14 +137,14 @@ describe("seal and open (§4)", () => {
   });
 
   it("opens the largest message", async () => {
-    const sealed = await sealMessage({ identity: bob.identity, roomKey: key, kind: Kind.JSON, body: new Uint8Array(60_000).fill(0x20), parent: ZERO16 });
+    const sealed = await sealMessage({ identity: bob.identity, roomKey: key, kind: Kind.JSON, body: new Uint8Array(60_000).fill(0x20), parent: ZERO16, logHead: room.state.headHash });
     expect(sealed.envelope.length).toBeLessThanOrEqual(65_536);
     expect((await openMessage(sealed.envelope, expectFor())).body.length).toBe(60_000);
   });
 
   it("requires every expectation (a JavaScript caller cannot omit one)", async () => {
-    const { envelope } = await sealMessage({ identity: bob.identity, roomKey: key, kind: 1, body: text("x"), parent: ZERO16 });
-    for (const missing of ["roomId", "epoch", "roomKey", "allowedSenders", "isSeen"] as const) {
+    const { envelope } = await sealMessage({ identity: bob.identity, roomKey: key, kind: 1, body: text("x"), parent: ZERO16, logHead: room.state.headHash });
+    for (const missing of ["roomId", "epoch", "roomKey", "allowedSenders", "isLogHeadAcceptable", "isSeen"] as const) {
       const partial = { ...expectFor() } as Partial<OpenExpectations>;
       delete partial[missing];
       await expect(openMessage(envelope, partial as OpenExpectations)).rejects.toThrow(TypeError);
@@ -147,16 +152,16 @@ describe("seal and open (§4)", () => {
   });
 
   describe("rejects", () => {
-    const seal = (who: Person = bob) => sealMessage({ identity: who.identity, roomKey: key, kind: 1, body: text("x"), parent: ZERO16 }).then((s) => s.envelope);
+    const seal = (who: Person = bob) => sealMessage({ identity: who.identity, roomKey: key, kind: 1, body: text("x"), parent: ZERO16, logHead: room.state.headHash }).then((s) => s.envelope);
 
     it("tampered ciphertext (not re-signed: signature fails)", async () => {
       const env = await seal();
-      await rejectsWith(openMessage(flip(env, 80), expectFor()), "bad_signature");
+      await rejectsWith(openMessage(flip(env, 120), expectFor()), "bad_signature");
     });
 
     it("tampered ciphertext re-signed by the sender (decryption fails)", async () => {
       const env = await seal();
-      await rejectsWith(openMessage(await resign(flip(env, 80), bob.identity), expectFor()), "decrypt_failed");
+      await rejectsWith(openMessage(await resign(flip(env, 120), bob.identity), expectFor()), "decrypt_failed");
     });
 
     it("tampered signature", async () => {
@@ -166,7 +171,7 @@ describe("seal and open (§4)", () => {
 
     it("tampered header fields: sent_at and nonce, signed or re-signed", async () => {
       const env = await seal();
-      for (const offset of [54, 61, 62, 73]) {
+      for (const offset of [54, 61, 94, 105]) {
         await rejectsWith(openMessage(flip(env, offset), expectFor()), "bad_signature");
         await rejectsWith(openMessage(await resign(flip(env, offset), bob.identity), expectFor()), "decrypt_failed");
       }
@@ -180,10 +185,10 @@ describe("seal and open (§4)", () => {
 
     it("wrong length: truncated, too short, too long", async () => {
       const env = await seal();
-      const long = await sealMessage({ identity: bob.identity, roomKey: key, kind: 1, body: new Uint8Array(500), parent: ZERO16 });
+      const long = await sealMessage({ identity: bob.identity, roomKey: key, kind: 1, body: new Uint8Array(500), parent: ZERO16, logHead: room.state.headHash });
       await rejectsWith(openMessage(long.envelope.subarray(0, long.envelope.length - 1), expectFor()), "bad_signature");
       await rejectsWith(openMessage(concat(long.envelope, new Uint8Array(1)), expectFor()), "bad_signature");
-      await rejectsWith(openMessage(env.subarray(0, 217), expectFor()), "malformed");
+      await rejectsWith(openMessage(env.subarray(0, 249), expectFor()), "malformed");
       await rejectsWith(openMessage(new Uint8Array(65_537), expectFor()), "malformed");
     });
 
@@ -210,7 +215,7 @@ describe("seal and open (§4)", () => {
       new DataView(moved.buffer).setUint32(18, key.epoch + 1);
       await rejectsWith(openMessage(await resign(moved, bob.identity), expectFor()), "wrong_epoch");
       // An old-epoch envelope opened as the current epoch.
-      const old = await sealMessage({ identity: alice.identity, roomKey: oldKey, kind: 1, body: text("x"), parent: ZERO16 });
+      const old = await sealMessage({ identity: alice.identity, roomKey: oldKey, kind: 1, body: text("x"), parent: ZERO16, logHead: room.state.headHash });
       await rejectsWith(openMessage(old.envelope, expectFor()), "wrong_epoch");
     });
 
@@ -236,7 +241,7 @@ describe("seal and open (§4)", () => {
       const k = r.keys.get(r.state.epoch)!;
       const env = await craft({ signer: carol.identity, roomKey: k, payload: encodePayload({ kind: 1, parent: ZERO16, body: text("still here") }) });
       await rejectsWith(
-        openMessage(env, { roomId: r.roomId, epoch: k.epoch, roomKey: k, allowedSenders: membersAtEpochStart(r.state, k.epoch), isSeen: () => false }),
+        openMessage(env, { roomId: r.roomId, epoch: k.epoch, roomKey: k, allowedSenders: membersAtEpochStart(r.state, k.epoch), isLogHeadAcceptable: () => true, isSeen: () => false }),
         "sender_not_allowed",
       );
     });
@@ -257,6 +262,22 @@ describe("seal and open (§4)", () => {
       await rejectsWith(openMessage(env, expectFor()), "bad_padding");
     });
 
+    it("a log head the receiver does not accept: another log, an older entry, or a tampered one", async () => {
+      const env = await seal();
+      // The receiver decides; anything but exactly true is a refusal.
+      await rejectsWith(openMessage(env, expectFor({ isLogHeadAcceptable: () => false })), "wrong_log_head");
+      await rejectsWith(openMessage(env, expectFor({ isLogHeadAcceptable: (() => undefined) as unknown as () => boolean })), "wrong_log_head");
+      // A sender on a different log (a fork) names a head this log does not contain.
+      const forked = await craft({ signer: bob.identity, roomKey: key, payload: encodePayload({ kind: 1, parent: ZERO16, body: text("hi") }), logHead: randomBytes(32) });
+      await rejectsWith(openMessage(forked, expectFor()), "wrong_log_head");
+      // A sender who had not yet seen the newest entry names an older head.
+      const stale = await craft({ signer: bob.identity, roomKey: key, payload: encodePayload({ kind: 1, parent: ZERO16, body: text("hi") }), logHead: room.state.hashes[0] });
+      await rejectsWith(openMessage(stale, expectFor()), "wrong_log_head");
+      // The head is covered by the signature and by the associated data.
+      await rejectsWith(openMessage(flip(env, 62), expectFor({ isLogHeadAcceptable: () => true })), "bad_signature");
+      await rejectsWith(openMessage(await resign(flip(env, 62), bob.identity), expectFor({ isLogHeadAcceptable: () => true })), "decrypt_failed");
+    });
+
     it("replays, and treats a non-boolean isSeen answer as seen", async () => {
       const env = await seal();
       await rejectsWith(openMessage(env, expectFor({ isSeen: () => true })), "replay");
@@ -265,3 +286,7 @@ describe("seal and open (§4)", () => {
     });
   });
 });
+
+function viaNodeHead(envelope: Uint8Array): Uint8Array {
+  return node.openEnvelope(envelope, key.raw!).logHead;
+}

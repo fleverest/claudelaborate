@@ -32,6 +32,8 @@ import {
   buildKeyBundle,
   emptyLog,
   entryHash,
+  bundleHash,
+  epochAtSeq,
   epochInfo,
   equal,
   fromB64u,
@@ -202,6 +204,12 @@ export interface SessionOptions {
    * also be given as part of `roomId` in the `<room>.<genesis>` form.
    */
   genesisHash?: Uint8Array | string;
+  /**
+   * Lets a first join go ahead with no genesis hash, trusting the server about
+   * which room this is. Unsafe; for tests and tools that verify the room some
+   * other way. Default false.
+   */
+  allowUnpinnedJoin?: boolean;
 }
 
 export interface AddMemberOptions {
@@ -247,7 +255,7 @@ interface PendingRequest {
 }
 
 const ZERO16 = new Uint8Array(16);
-const FATAL: ReadonlySet<string> = new Set(["invalid_log", "log_fork", "log_incomplete", "protocol", "auth_failed", "not_member", "removed"]);
+const FATAL: ReadonlySet<string> = new Set(["invalid_log", "log_fork", "log_incomplete", "protocol", "auth_failed", "not_member", "removed", "genesis_required"]);
 
 const num = (value: unknown): number | null => (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : null);
 
@@ -342,13 +350,20 @@ export class RoomSession {
   private opLock: Promise<unknown> = Promise.resolve();
   private syncLock: Promise<unknown> = Promise.resolve();
   private readonly pending = new Map<string, PendingRequest>();
-  private syncWaiter: { resolve(frame: Frame): void; reject(error: unknown): void; msgAfter: number } | null = null;
-  /** True once a full sync has finished on the current socket; pushed frames are then live. */
+  private syncWaiter: { resolve(frame: Frame): void; reject(error: unknown): void; msgAfter: number; id: string } | null = null;
+  private syncCounter = 0;
+  /** True once a full sync has finished on the current socket; pushed frames are then handled as they arrive. */
   private live = false;
-  /** Message frames received while not live, by seq, processed in order as history. */
-  private readonly buffered = new Map<number, Frame>();
-  /** Message frames from a newer epoch than the verified log, retried after a log resync. */
-  private deferredFuture: Frame[] = [];
+  /**
+   * Messages the server pushed while a sync was in flight, with the log head
+   * this client had when each arrived. They are live messages, not history,
+   * and are checked as such once the sync has finished.
+   */
+  private pushedDuringSync: { frame: Frame; headSeq: number }[] = [];
+  /** Pushed messages naming a log head this client does not have yet, retried after a resync. */
+  private deferredFuture: { frame: Frame; headSeq: number }[] = [];
+  /** Who was a member, and whether the room was rekey-pending, right after each verified entry. */
+  private readonly snapshots: { members: ReadonlyMap<string, number>; rekeyPending: boolean }[] = [];
   private cidCounter = 0;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -364,6 +379,7 @@ export class RoomSession {
     error: new Set(),
   };
 
+  private readonly allowUnpinnedJoin: boolean;
   /** The GENESIS hash this session was told to expect, if any. */
   private readonly expectedGenesis: Bytes | null;
   /** The hash of the verified GENESIS entry, once seen. */
@@ -387,6 +403,7 @@ export class RoomSession {
     if (typeof expected === "string") expected = fromB64u(expected);
     if (expected !== null && expected.length !== 32) throw new SessionError("bad_argument", "genesisHash must be 32 bytes");
     this.expectedGenesis = expected ? new Uint8Array(expected) : null;
+    this.allowUnpinnedJoin = options.allowUnpinnedJoin === true;
     this.roomId = decodeRoomId(options.roomId);
     this.roomIdText = b64u(this.roomId);
     this.identity = options.identity;
@@ -488,17 +505,21 @@ export class RoomSession {
   sendPayload(kind: number, body: Uint8Array): Promise<ChatMessage> {
     return this.exclusive(async () => {
       let lastError: unknown = null;
-      let sealed: { envelope: Bytes; msgId: Bytes; epoch: number; parent: string | null } | null = null;
+      type Sealed = { envelope: Bytes; msgId: Bytes; epoch: number; parent: string | null; head: Bytes };
+      let sealed: Sealed | null = null;
       for (let attempt = 0; attempt < this.maxRetries; attempt++) {
         await this.ensureReady();
-        let current: { envelope: Bytes; msgId: Bytes; epoch: number; parent: string | null } | null = null;
+        let current: Sealed | null = null;
         try {
-          if (this.log.rekeyPending) await this.appendOnce({ op: Op.REKEY }); // §4.3 step 1
+          // §4.3 step 1: rotate first if the room is rekey-pending. Also rotate if
+          // this client never got a usable key for the current epoch (a member
+          // rotated to a key it could not open): it needs no old key to make a new one.
+          if (this.log.rekeyPending || !this.keyFor(this.log.epoch)) await this.appendOnce({ op: Op.REKEY });
           const roomKey = this.keyFor(this.log.epoch);
           if (!roomKey) throw new SessionError("no_key", `no verified room key for epoch ${this.log.epoch}`);
-          // Re-seal only if the epoch moved; after a dropped socket the same
+          // Re-seal only if the log moved; after a dropped socket the same
           // envelope is resent so that a stored copy answers `duplicate`.
-          if (!sealed || sealed.epoch !== this.log.epoch) {
+          if (!sealed || !equal(sealed.head, this.log.headHash)) {
             const parent = this.cursor.lastMsgId;
             const result = await sealMessage({
               identity: this.identity,
@@ -506,8 +527,9 @@ export class RoomSession {
               kind,
               body,
               parent: parent ? fromB64u(parent) : ZERO16,
+              logHead: this.log.headHash,
             });
-            sealed = { ...result, epoch: this.log.epoch, parent };
+            sealed = { ...result, epoch: this.log.epoch, parent, head: this.log.headHash };
           }
           const sent = (current = sealed);
           return (await this.request({ t: "send", env: b64u(sent.envelope) }, async (frame) => {
@@ -525,8 +547,12 @@ export class RoomSession {
             // Already delivered (e.g. via sync after a reconnect) unless unseen.
             return this.ownMessage(current.msgId, 0, Date.now(), current.epoch, kind, body, current.parent, !seen);
           }
-          if (code === "stale_epoch" || code === "rekey_required" || code === "log_conflict") {
+          if (code === "stale_epoch" || code === "stale_log" || code === "rekey_required" || code === "log_conflict") {
             await this.resync();
+            continue;
+          }
+          if (code === "rate_limited") {
+            await new Promise((resolve) => setTimeout(resolve, 1_000 * (attempt + 1)));
             continue;
           }
           if (code === "disconnected" || code === "timeout") continue;
@@ -659,6 +685,10 @@ export class RoomSession {
             await this.resync();
             continue;
           }
+          if (code === "rate_limited") {
+            await new Promise((resolve) => setTimeout(resolve, 1_000 * (attempt + 1)));
+            continue;
+          }
           if (code === "disconnected" || code === "timeout") continue;
           throw error;
         }
@@ -733,9 +763,14 @@ export class RoomSession {
   private async connectSteps(mode: "join" | "create"): Promise<void> {
     this.mode = mode;
     await this.loadState();
+    // A first join needs something to check the room against (SPEC §6.3). Later
+    // connects have the pinned head; a creator makes the first entry itself.
+    if (mode === "join" && !this.pinned && !this.expectedGenesis && !this.allowUnpinnedJoin) {
+      throw new SessionError("genesis_required", "joining a room for the first time needs its genesis hash (<room id>.<genesis hash>)");
+    }
     const gen = ++this.wsGen;
     this.live = false;
-    this.buffered.clear();
+    this.pushedDuringSync = [];
     const ws = await this.factory(this.url);
     if (gen !== this.wsGen) {
       ws.close(1000, "superseded");
@@ -844,12 +879,14 @@ export class RoomSession {
         ? new SessionError("not_member", `server refused this key (${reason || "4403"})`)
         : code === 4404
           ? new SessionError("no_room", "the room does not exist; create it first")
+          : code === 4410
+            ? new SessionError("old_room", "this room was made with an older, incompatible version and cannot be used; create a new one")
           : code === 4401
           ? new SessionError("auth_failed", `authentication failed (${reason || "4401"})`)
           : new SessionError("disconnected", `socket closed (${code})`);
     this.dropSocket(error);
     if (this._state === "closed" || this._state === "failed" || this._state === "removed") return;
-    if (code === 4403 || code === 4404) return this.fail(error);
+    if (code === 4403 || code === 4404 || code === 4410) return this.fail(error);
     if (code === 4401 && this.reconnectAttempts >= 3) return this.fail(error);
     if (this._state === "connecting" || this.connectInFlight) return; // the connect attempt reports the failure
     this.scheduleReconnect();
@@ -1017,10 +1054,12 @@ export class RoomSession {
       const msgAfter = this.cursor.seq;
       const synced = await this.withTimeout(
         new Promise<Frame>((resolve, reject) => {
-          this.syncWaiter = { resolve, reject, msgAfter };
+          const id = `s${++this.syncCounter}`;
+          this.syncWaiter = { resolve, reject, msgAfter, id };
           try {
             this.post({
               t: "sync",
+              id,
               ...(this.log.seq >= 0 ? { log_after: this.log.seq } : {}),
               msg_after: msgAfter,
               limit: this.pageSize,
@@ -1039,9 +1078,15 @@ export class RoomSession {
       }
       if (page > 100_000) break;
     }
-    // Go live: drain whatever is still buffered (pushed during the sync), as history.
+    // Go live. Messages pushed while the sync ran are live messages: check them as such.
     await this.enqueue(async () => {
-      await this.drainBuffered(Number.POSITIVE_INFINITY);
+      const pushed = this.pushedDuringSync;
+      this.pushedDuringSync = [];
+      for (const { frame, headSeq } of pushed) {
+        const seq = num(frame.seq);
+        if (seq !== null && seq <= this.cursor.seq) continue; // the replay already covered it
+        await this.onMessageFrame(frame, false, false, headSeq);
+      }
       this.live = true;
       // A self-REMOVE or LEAVE that arrived between the last `synced` and now was not checked as live.
       if (this.log.seq >= 0 && !this.log.members.has(this.identity.id)) {
@@ -1051,13 +1096,13 @@ export class RoomSession {
     if (this.fatalError) throw this.fatalError; // e.g. removed while going live
     const future = this.deferredFuture;
     this.deferredFuture = [];
-    for (const frame of future) await this.enqueue(() => this.onMessageFrame(frame, false, true));
+    for (const { frame, headSeq } of future) await this.enqueue(() => this.onMessageFrame(frame, false, true, headSeq));
   }
 
   private async onSynced(frame: Frame): Promise<void> {
     // The waiter stays registered until the checks pass, so a fatal failure here rejects it.
     const waiter = this.syncWaiter;
-    if (!waiter) return; // unsolicited; ignore
+    if (!waiter || frame.sync !== waiter.id) return; // not the answer to this client's request; ignore
     // The log must reach what was verified before (§6.3) and what the server itself says its head is.
     if (this.pinned && this.log.seq < this.pinned.seq) {
       throw new SessionError("log_fork", `log ends at ${this.log.seq}, before the verified head ${this.pinned.seq}`);
@@ -1066,10 +1111,12 @@ export class RoomSession {
     if (head === null || head > this.log.seq) {
       throw new SessionError("log_incomplete", `the server's log head is ${String(frame.log_head)} but it sent entries to ${this.log.seq}`);
     }
-    // Process this page's messages in order, as far as they are contiguous.
-    let end = waiter.msgAfter;
-    while (this.buffered.has(end + 1)) end++;
-    await this.drainBuffered(end);
+    // The page's messages were handled as they arrived; the server says where the page ended.
+    const through = num(frame.msg_through);
+    if (through !== null && through > this.cursor.seq) {
+      this.cursor = { ...this.cursor, seq: through };
+      await this.store.setCursor(this.cursor);
+    }
     // A REMOVE or LEAVE of this identity met while catching up counts only if
     // the verified log, as far as it now reaches, does not add it back.
     if (this.log.seq >= 0 && !this.log.members.has(this.identity.id)) {
@@ -1077,16 +1124,6 @@ export class RoomSession {
     }
     if (this.syncWaiter === waiter) this.syncWaiter = null;
     waiter.resolve(frame);
-  }
-
-  private async drainBuffered(upTo: number): Promise<void> {
-    const seqs = [...this.buffered.keys()].filter((seq) => seq <= upTo).sort((a, b) => a - b);
-    for (const seq of seqs) {
-      const frame = this.buffered.get(seq)!;
-      this.buffered.delete(seq);
-      if (seq <= this.cursor.seq) continue; // already processed
-      await this.onMessageFrame(frame, true, false);
-    }
   }
 
   // ---------------------------------------------------------------- frames
@@ -1108,7 +1145,8 @@ export class RoomSession {
       const nonce = fromB64u(frame.nonce);
       if (nonce.length !== 32) throw new SessionError("protocol", "challenge nonce is not 32 bytes");
       // The host comes from the URL this client dialled, never from the server (§7).
-      const sig = await signAuthResponse(this.identity, { nonce, roomId: this.roomId, host: authHost(this.url) });
+      const create = this.mode === "create";
+      const sig = await signAuthResponse(this.identity, { nonce, roomId: this.roomId, host: authHost(this.url), create });
       this.phase = "auth";
       // `create` tells the server this key is willing to found the room; without it an empty room is refused, not claimed.
       this.post({ t: "auth", pub: this.identity.id, sig: b64u(sig), ...(this.mode === "create" ? { create: true } : {}) });
@@ -1128,9 +1166,13 @@ export class RoomSession {
       case "log":
         return this.onLogFrame(frame);
       case "msg": {
-        if (this.live) return this.onMessageFrame(frame, false, false);
-        const seq = num(frame.seq);
-        if (seq !== null && !this.buffered.has(seq)) this.buffered.set(seq, frame);
+        // A frame marked with this client's in-flight sync is replayed history.
+        // Anything unmarked is a live push, whenever it arrives; a mark that
+        // matches no request of ours earns no leniency.
+        const waiter = this.syncWaiter;
+        if (waiter && frame.sync === waiter.id) return this.onMessageFrame(frame, true, false, this.log.seq);
+        if (this.live) return this.onMessageFrame(frame, false, false, this.log.seq);
+        this.pushedDuringSync.push({ frame, headSeq: this.log.seq });
         return;
       }
       case "synced":
@@ -1186,7 +1228,7 @@ export class RoomSession {
 
     // The subject's bundle (GENESIS and ADD only), checked against the subject named in the verified entry.
     if (frame.bundle !== undefined && frame.bundle !== null) {
-      if (entry.op === Op.GENESIS || entry.op === Op.ADD) await this.learnBundle(frame.bundle, entry.subject);
+      if (entry.op === Op.GENESIS || entry.op === Op.ADD) await this.learnBundle(frame.bundle, entry.subject, entry.bundleHash);
       else this.emit("error", new SessionError("bad_bundle", `log frame ${next.seq} carries a bundle it should not`));
     }
 
@@ -1211,6 +1253,7 @@ export class RoomSession {
     }
     this.log = next;
     this.verifiedHashes.set(b64u(next.headHash), next.seq);
+    this.snapshots[next.seq] = { members: next.members, rekeyPending: next.rekeyPending };
     if (!this.pinned || next.seq > this.pinned.seq) {
       this.pinned = { seq: next.seq, hash: next.headHash };
       await this.store.setPinnedHead(this.pinned);
@@ -1237,9 +1280,13 @@ export class RoomSession {
     }
   }
 
-  private async learnBundle(value: unknown, subject: Bytes): Promise<void> {
+  private async learnBundle(value: unknown, subject: Bytes, committed: Bytes): Promise<void> {
     try {
       if (typeof value !== "string") throw new CryptoError("malformed", "bundle is not a string");
+      // The entry that added the member commits to this exact bundle: the server cannot serve another, even an older valid one.
+      if (!equal(await bundleHash(fromB64u(value)), committed)) {
+        throw new CryptoError("wrong_identity", "not the bundle the log entry commits to");
+      }
       const id = b64u(subject);
       const verified = await verifyKeyBundle(fromB64u(value), { expected: subject, previous: this.bundles.get(id) ?? null });
       const known = this.bundles.get(id);
@@ -1283,7 +1330,45 @@ export class RoomSession {
    * live-epoch rule; `retried` stops a future-epoch message from being
    * deferred twice.
    */
-  private async onMessageFrame(frame: Frame, history: boolean, retried: boolean): Promise<void> {
+  /**
+   * Decides whether the log head a message names lets its sender have sent it
+   * (SPEC §4.4 step 3). The head must be an entry of this client's verified
+   * log, lying in the message's epoch; at that point the sender must have been
+   * a member and the room must not have been rekey-pending. A message pushed
+   * live must also name a head no older than this client's own head when the
+   * message arrived: an honest server only accepts a message that names its
+   * current head, and delivers log entries and messages in order.
+   * Returns null if acceptable.
+   */
+  private judgeLogHead(
+    header: { logHead: Uint8Array; epoch: number; sender: Uint8Array },
+    history: boolean,
+    arrivalHeadSeq: number,
+  ): { code: string; reason: string; unknown?: boolean } | null {
+    const headSeq = this.verifiedHashes.get(b64u(header.logHead)) ?? -1;
+    if (headSeq < 0) {
+      return header.epoch > this.log.epoch
+        ? { code: "future_epoch", reason: `message is for epoch ${header.epoch}, newer than the verified ${this.log.epoch}`, unknown: true }
+        : { code: "unknown_log_head", reason: "message names a log head this client has not verified", unknown: true };
+    }
+    if (epochAtSeq(this.log, headSeq) !== header.epoch) {
+      return { code: "wrong_log_head", reason: "message names a log head outside its own epoch" };
+    }
+    if (!history && headSeq < arrivalHeadSeq) {
+      return header.epoch < epochAtSeq(this.log, arrivalHeadSeq)
+        ? { code: "stale_epoch", reason: `pushed message is for epoch ${header.epoch}, older than the current one` }
+        : { code: "stale_log_head", reason: "pushed message names a log head older than this client's" };
+    }
+    const then = this.snapshots[headSeq];
+    if (!then) return { code: "wrong_log_head", reason: "no record of the log at that head" };
+    if (then.rekeyPending) return { code: "rekey_pending", reason: "message sent while the room was rekey-pending" };
+    if (!then.members.has(b64u(header.sender))) {
+      return { code: "not_current_member", reason: "sender was not a member at the log head it named" };
+    }
+    return null;
+  }
+
+  private async onMessageFrame(frame: Frame, history: boolean, retried: boolean, arrivalHeadSeq: number): Promise<void> {
     const seq = num(frame.seq);
     const reject = (code: string, reason: string, claimedSender?: string, claimedEpoch?: number): void =>
       this.emit("rejected", { seq, code, reason, claimedSender, claimedEpoch });
@@ -1303,32 +1388,23 @@ export class RoomSession {
     const claimedSender = b64u(header.sender);
     const epoch = header.epoch;
 
-    if (!history) {
-      // §4.4: once synced, a pushed message must carry the current epoch.
-      if (epoch > this.log.epoch && !retried) {
-        // The server may be withholding log entries; resync and retry this one once.
-        this.deferredFuture.push(frame);
+    // §4.4 step 3: the log head the sender named decides whether it may have sent this.
+    const verdict = this.judgeLogHead(header, history, arrivalHeadSeq);
+    if (verdict) {
+      if (verdict.unknown && !history && !retried) {
+        // The sender is ahead of this client, or on another log. Resync, then judge once more.
+        this.deferredFuture.push({ frame, headSeq: arrivalHeadSeq });
         void this.syncAll().catch(() => undefined);
-        reject("future_epoch", `pushed message is for epoch ${epoch}, newer than the verified ${this.log.epoch}; resyncing`, claimedSender, epoch);
+        reject(verdict.code, `${verdict.reason}; resyncing`, claimedSender, epoch);
         return;
       }
-      if (epoch !== this.log.epoch) {
-        reject(epoch > this.log.epoch ? "future_epoch" : "stale_epoch", `pushed message is for epoch ${epoch}, not the current ${this.log.epoch}`, claimedSender, epoch);
-        await this.store.setCursor(this.cursor);
-        return;
+      if (verdict.unknown && !history) {
+        // Still unknown after a resync: the server is withholding log entries, or the sender is on a fork.
+        this.emit("error", new SessionError("log_suspect", `a message from ${claimedSender} names a log head this client cannot obtain`));
       }
-      // Stricter than §4.4 for live pushes: nobody may send while rekey-pending,
-      // and the sender must still be a member (an honest server enforces both).
-      if (this.log.rekeyPending) {
-        reject("rekey_pending", "pushed message while the room is rekey-pending", claimedSender, epoch);
-        await this.store.setCursor(this.cursor);
-        return;
-      }
-      if (!this.log.members.has(claimedSender)) {
-        reject("not_current_member", "pushed message from a key that is no longer a member", claimedSender, epoch);
-        await this.store.setCursor(this.cursor);
-        return;
-      }
+      reject(verdict.code, verdict.reason, claimedSender, epoch);
+      await this.store.setCursor(this.cursor);
+      return;
     }
 
     const roomKey = this.keyFor(epoch);
@@ -1345,6 +1421,8 @@ export class RoomSession {
         epoch,
         roomKey,
         allowedSenders: membersAtEpochStart(this.log, epoch),
+        // Judged again here, now on the authenticated header.
+        isLogHeadAcceptable: (head) => this.judgeLogHead({ ...header, logHead: head }, history, arrivalHeadSeq) === null,
         isSeen: async (id) => Boolean(await this.store.hasSeen(b64u(id))),
       });
     } catch (error) {

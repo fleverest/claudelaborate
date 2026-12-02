@@ -61,8 +61,39 @@ export function cleanName(name: string, max: number): string {
     .slice(0, max);
 }
 
+/** Choices that apply to this device only. */
+export interface Preferences {
+  /**
+   * Keep decrypted messages in this browser's storage so they are still there
+   * after a reload. When off, they live in memory only: closing the tab loses
+   * them, and they cannot be fetched again (the server holds only ciphertext
+   * this device will not accept twice).
+   */
+  keepHistory: boolean;
+}
+
+const DEFAULT_PREFERENCES: Preferences = { keepHistory: true };
+
 export class AppStore {
+  private preferences: Preferences | null = null;
+
   constructor(readonly db: Db) {}
+
+  // -------------------------------------------------------------- preferences
+
+  async getPreferences(): Promise<Preferences> {
+    this.preferences ??= { ...DEFAULT_PREFERENCES, ...((await this.db.get<Partial<Preferences>>("identity", "preferences")) ?? {}) };
+    return this.preferences;
+  }
+
+  /** Saves the preferences. Turning history off also deletes the decrypted history already stored. */
+  async setPreferences(next: Preferences): Promise<void> {
+    await this.db.write(["identity", "timeline"], (tx) => {
+      tx.objectStore("identity").put(next, "preferences");
+      if (!next.keepHistory) tx.objectStore("timeline").clear();
+    });
+    this.preferences = { ...next };
+  }
 
   // ---------------------------------------------------------------- identity
 
@@ -153,6 +184,7 @@ export class AppStore {
   }
 
   async putTimelineItem(item: TimelineItem): Promise<void> {
+    if (!(await this.getPreferences()).keepHistory) return; // memory only
     await this.db.put("timeline", item);
   }
 

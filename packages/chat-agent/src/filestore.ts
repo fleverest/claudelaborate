@@ -13,7 +13,7 @@
  * (a changed pinned head looks like a fork) but cannot make it accept a
  * wrong key or member.
  */
-import { readFile } from "node:fs/promises";
+import { open, readFile, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { MessageCursor, PinnedHead, RoomStore } from "chat-client";
 import { b64u, concat, fromB64u, importRoomKey, type RoomKey } from "chat-crypto";
@@ -39,6 +39,11 @@ function createdAt(bundleText: string): number {
     return -1;
   }
 }
+
+/** Replay-guard IDs kept per room. Older ones are dropped; see SPEC §11 on replays. */
+const MAX_SEEN = 50_000;
+const LOCK_WAIT_MS = 5_000;
+const STALE_LOCK_MS = 10_000;
 
 export class FileStore implements RoomStore {
   readonly path: string;
@@ -87,13 +92,48 @@ export class FileStore implements RoomStore {
   private save(): Promise<void> {
     const run = async (): Promise<void> => {
       const state = this.state!;
-      await this.mergeFromDisk(state);
-      state.seen = [...this.seen];
-      await writePrivateFile(this.path, `${JSON.stringify(state)}\n`);
+      const unlock = await this.lock();
+      try {
+        await this.mergeFromDisk(state);
+        // Keep the newest IDs only: the list is rewritten on every change.
+        if (this.seen.size > MAX_SEEN) this.seen = new Set([...this.seen].slice(-MAX_SEEN));
+        state.seen = [...this.seen];
+        await writePrivateFile(this.path, `${JSON.stringify(state)}\n`);
+      } finally {
+        await unlock();
+      }
     };
     const next = this.writing.catch(() => undefined).then(run);
     this.writing = next;
     return next;
+  }
+
+  /**
+   * Takes the room file's lock, so that the read-merge-write above is not
+   * interleaved with another process doing the same. The lock is a file
+   * created exclusively; one left behind by a crashed process is taken over
+   * after `STALE_LOCK_MS`. If the lock cannot be had in time the write goes
+   * ahead anyway: the merge still protects against most losses.
+   */
+  private async lock(): Promise<() => Promise<void>> {
+    const lockPath = `${this.path}.lock`;
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    for (;;) {
+      try {
+        await (await open(lockPath, "wx", 0o600)).close();
+        return async () => {
+          await unlink(lockPath).catch(() => undefined);
+        };
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") return async () => undefined; // no state directory yet; the write creates it
+        if (code !== "EEXIST") throw error;
+        const age = await stat(lockPath).then((s) => Date.now() - s.mtimeMs, () => 0);
+        if (age > STALE_LOCK_MS) await unlink(lockPath).catch(() => undefined);
+        else if (Date.now() > deadline) return async () => undefined;
+        else await new Promise((resolve) => setTimeout(resolve, 15 + Math.random() * 25));
+      }
+    }
   }
 
   /** Merges state written to the file by others: keys and bundles it lacks, seen IDs, and a further pinned head or cursor. */

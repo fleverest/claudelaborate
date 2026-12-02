@@ -46,12 +46,13 @@ describe("interop with src/wire.ts", () => {
     const room = await TestRoom.with(alice);
     const key = room.keys.get(1)!;
     for (const size of [0, 43, 44, 60_000]) {
-      const { envelope, msgId } = await sealMessage({ identity: alice.identity, roomKey: key, kind: 2, body: new Uint8Array(size), parent: new Uint8Array(16) });
+      const { envelope, msgId } = await sealMessage({ identity: alice.identity, roomKey: key, kind: 2, body: new Uint8Array(size), parent: new Uint8Array(16), logHead: room.state.headHash });
       const parsed = parseEnvelope(envelope);
       expect(parsed).not.toBeNull();
       expect(parsed!.roomId).toEqual(room.roomId);
       expect(parsed!.epoch).toBe(1);
       expect(parsed!.sender).toEqual(alice.identity.ed25519Pub);
+      expect(parsed!.logHead).toEqual(room.state.headHash);
       expect(await verifySigned(parsed!.sender, parsed!.sig, parsed!.signed)).toBe(true);
       expect((await sha256(parsed!.signed)).slice(0, 16)).toEqual(msgId);
     }
@@ -62,11 +63,16 @@ describe("interop with src/wire.ts", () => {
     const nonce = crypto.getRandomValues(new Uint8Array(32));
     for (const roomId of [crypto.getRandomValues(new Uint8Array(16)), null]) {
       const host = "example.com";
-      const mine = authResponse({ nonce, roomId, pub: alice.identity.ed25519Pub, host });
-      const theirs = serverAuthResponse(nonce, roomId ?? new Uint8Array(16), alice.identity.ed25519Pub, host)!;
-      expect(mine).toEqual(theirs);
-      const sig = await signAuthResponse(alice.identity, { nonce, roomId, host });
-      expect(await verifySigned(alice.identity.ed25519Pub, sig, theirs)).toBe(true);
+      for (const create of [false, true]) {
+        const mine = authResponse({ nonce, roomId, pub: alice.identity.ed25519Pub, host, create });
+        const theirs = serverAuthResponse(nonce, roomId ?? new Uint8Array(16), alice.identity.ed25519Pub, host, create)!;
+        expect(mine).toEqual(theirs);
+        const sig = await signAuthResponse(alice.identity, { nonce, roomId, host, create });
+        expect(await verifySigned(alice.identity.ed25519Pub, sig, theirs)).toBe(true);
+        // A signature for one value of the flag does not verify for the other.
+        const other = serverAuthResponse(nonce, roomId ?? new Uint8Array(16), alice.identity.ed25519Pub, host, !create)!;
+        expect(await verifySigned(alice.identity.ed25519Pub, sig, other)).toBe(false);
+      }
     }
   });
 });

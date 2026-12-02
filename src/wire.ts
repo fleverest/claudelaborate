@@ -9,10 +9,10 @@ export const SIG_CONTEXT: Bytes = new Uint8Array(new TextEncoder().encode("claud
 export const ZERO32: Bytes = new Uint8Array(32);
 
 export const ROOM_ID_BYTES = 16;
-export const ENTRY_BYTES = 228;
+export const ENTRY_BYTES = 260;
 export const WRAP_BYTES = 128;
 export const BUNDLE_BYTES = 138;
-const ENVELOPE_HEADER_BYTES = 74;
+const ENVELOPE_HEADER_BYTES = 106;
 const SIGNATURE_BYTES = 64;
 /** Header, the smallest padded payload (64) with its GCM tag (16), signature. */
 export const MIN_ENVELOPE_BYTES = ENVELOPE_HEADER_BYTES + 80 + SIGNATURE_BYTES;
@@ -47,8 +47,53 @@ export async function sha256(bytes: Uint8Array): Promise<Bytes> {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
 }
 
+// The group order L, little-endian, and the y coordinates of the small-order points.
+const ORDER_L = Uint8Array.from([
+  0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+]);
+const SMALL_ORDER_Y = [
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+];
+const hex = (bytes: Uint8Array): string => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+function acceptablePoint(point: Uint8Array): boolean {
+  const y = point.slice();
+  y[31] &= 0x7f;
+  if (y[31] === 0x7f && y[0] >= 0xed && y.subarray(1, 31).every((byte) => byte === 0xff)) return false; // y >= p
+  return !SMALL_ORDER_Y.includes(hex(y));
+}
+
+function canonicalScalar(scalar: Uint8Array): boolean {
+  for (let i = 31; i >= 0; i--) {
+    if (scalar[i] !== ORDER_L[i]) return scalar[i] < ORDER_L[i];
+  }
+  return false;
+}
+
+/**
+ * The checks of SPEC.md §2 that come before the platform's Ed25519: canonical,
+ * not-small-order public key and R, and S below the group order. The clients
+ * apply the same checks (chat-crypto's `strictSignatureShape`), so that the
+ * server never accepts a signature a client would reject.
+ */
+export function strictSignatureShape(pub: Uint8Array, sig: Uint8Array): boolean {
+  return (
+    pub.length === 32 &&
+    sig.length === 64 &&
+    acceptablePoint(pub) &&
+    acceptablePoint(sig.subarray(0, 32)) &&
+    canonicalScalar(sig.subarray(32))
+  );
+}
+
 /** Verifies an Ed25519 signature over `SIG_CONTEXT || body`. Never throws. */
 export async function verifySigned(pub: Uint8Array, sig: Uint8Array, body: Uint8Array): Promise<boolean> {
+  if (!strictSignatureShape(pub, sig)) return false;
   try {
     const key = await crypto.subtle.importKey("raw", pub, "Ed25519", false, ["verify"]);
     return await crypto.subtle.verify("Ed25519", key, sig, concat(SIG_CONTEXT, body));
@@ -58,10 +103,17 @@ export async function verifySigned(pub: Uint8Array, sig: Uint8Array, body: Uint8
 }
 
 /** The bytes a client signs to authenticate, SPEC.md §7. Null if the host is too long. */
-export function authResponse(nonce: Uint8Array, roomId: Uint8Array, pub: Uint8Array, host: string): Bytes | null {
+export function authResponse(
+  nonce: Uint8Array,
+  roomId: Uint8Array,
+  pub: Uint8Array,
+  host: string,
+  create = false,
+): Bytes | null {
   const hostBytes = new TextEncoder().encode(host);
   if (hostBytes.length > 255) return null;
-  return concat(Uint8Array.of(VERSION, TYPE_AUTH), nonce, roomId, pub, Uint8Array.of(hostBytes.length), hostBytes);
+  const flags = create ? 0x01 : 0x00;
+  return concat(Uint8Array.of(VERSION, TYPE_AUTH), nonce, roomId, pub, Uint8Array.of(flags, hostBytes.length), hostBytes);
 }
 
 const u32 = (bytes: Uint8Array, offset: number): number =>
@@ -74,11 +126,14 @@ export interface Entry {
   prevHash: Bytes;
   op: number;
   signer: Bytes;
+  createdAt: number;
   epoch: number;
   keyCommit: Bytes;
   subject: Bytes;
   role: number;
-  /** Bytes 0–163, the part covered by `sig`. */
+  /** `H(key bundle)` of the subject for GENESIS and ADD; zeros otherwise. */
+  bundleHash: Bytes;
+  /** Bytes 0–195, the part covered by `sig`. */
   signed: Bytes;
   sig: Bytes;
 }
@@ -91,12 +146,14 @@ export function parseEntry(bytes: Uint8Array): Entry | null {
     prevHash: bytes.slice(22, 54),
     op: bytes[54],
     signer: bytes.slice(55, 87),
+    createdAt: Number(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(87)),
     epoch: u32(bytes, 95),
     keyCommit: bytes.slice(99, 131),
     subject: bytes.slice(131, 163),
     role: bytes[163],
-    signed: bytes.slice(0, 164),
-    sig: bytes.slice(164),
+    bundleHash: bytes.slice(164, 196),
+    signed: bytes.slice(0, 196),
+    sig: bytes.slice(196),
   };
 }
 
@@ -105,6 +162,9 @@ export interface Envelope {
   roomId: Bytes;
   epoch: number;
   sender: Bytes;
+  sentAt: number;
+  /** Hash of the newest log entry the sender had verified. */
+  logHead: Bytes;
   /** Everything except the trailing signature. */
   signed: Bytes;
   sig: Bytes;
@@ -117,6 +177,8 @@ export function parseEnvelope(bytes: Uint8Array): Envelope | null {
     roomId: bytes.slice(2, 18),
     epoch: u32(bytes, 18),
     sender: bytes.slice(22, 54),
+    sentAt: Number(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(54)),
+    logHead: bytes.slice(62, 94),
     signed: bytes.slice(0, bytes.length - SIGNATURE_BYTES),
     sig: bytes.slice(bytes.length - SIGNATURE_BYTES),
   };

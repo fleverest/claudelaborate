@@ -6,6 +6,7 @@ import {
   type Bundle,
   type Bytes,
   type Entry,
+  ENTRY_BYTES,
   equal,
   MAX_ENVELOPE_BYTES,
   Op,
@@ -26,10 +27,33 @@ const MAX_CID_CHARS = 32;
 const MAX_WRAPS = 4096;
 const SYNC_DEFAULT_LIMIT = 200;
 const SYNC_MAX_LIMIT = 1000;
+/** A claimed send or creation time further than this from the server's clock is refused. */
+const MAX_CLOCK_SKEW_MS = 10 * 60_000;
+/** Sockets that have not authenticated yet, per room. Further upgrades are refused until some finish or time out. */
+const MAX_PENDING_SOCKETS = 64;
+const MAX_SOCKETS = 2000;
+/** WebSocket upgrades per client address per room per minute. */
+const MAX_UPGRADES_PER_MINUTE = 120;
+/**
+ * Per-socket budget for frames after auth: a bucket of `RATE_BURST` tokens
+ * refilled at `RATE_PER_SECOND`. A send costs 1, a sync 2, an append 5.
+ */
+const RATE_BURST = 60;
+const RATE_PER_SECOND = 5;
+/** A socket that keeps sending while out of budget is closed after this many refused frames in a row. */
+const RATE_STRIKES = 30;
 export const AUTH_TIMEOUT_MS = 10_000;
 
 /** WebSocket close codes, SPEC.md §8.3. */
-export const Close = { AUTH_FAILED: 4401, NOT_MEMBER: 4403, NO_ROOM: 4404, AUTH_TIMEOUT: 4408 } as const;
+export const Close = {
+  AUTH_FAILED: 4401,
+  NOT_MEMBER: 4403,
+  NO_ROOM: 4404,
+  AUTH_TIMEOUT: 4408,
+  /** The room was created under an earlier, incompatible version of the protocol. */
+  OLD_ROOM: 4410,
+  RATE_LIMITED: 4429,
+} as const;
 
 /**
  * Everything the server remembers about one socket. It lives in the socket's
@@ -38,9 +62,9 @@ export const Close = { AUTH_FAILED: 4401, NOT_MEMBER: 4403, NO_ROOM: 4404, AUTH_
  */
 export type SocketState =
   /** Challenge sent, no valid `auth` yet. `nonce` is null once an attempt has used it. */
-  | { phase: "pending"; nonce: string | null; host: string; issued_at: number }
-  /** Proved possession of `pub` and was authorised for this room. */
-  | { phase: "ready"; pub: string; connected_at: number };
+  | { phase: "pending"; nonce: string | null; host: string; room: string; issued_at: number }
+  /** Proved possession of `pub` and was authorised for this room. `tokens`, `refilled_at` and `strikes` are its rate budget. */
+  | { phase: "ready"; pub: string; connected_at: number; tokens: number; refilled_at: number; strikes: number };
 
 type Frame = Record<string, unknown>;
 type Applied =
@@ -91,11 +115,14 @@ function field(value: unknown, length: number): Bytes | null {
  */
 export class Room extends DurableObject<Env> {
   private readonly sql: SqlStorage;
+  /** Cache of "the tables exist". Storage is written only once a key creates the room. */
+  private schemaReady: boolean | null = null;
+  /** Upgrades per client address in the current minute. A cache: losing it on eviction only resets the count. */
+  private upgrades = new Map<string, { windowStart: number; count: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
-    ensureSchema(this.sql);
     // Answered by the runtime without waking a hibernated room.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"t":"ping"}', '{"t":"pong"}'));
   }
@@ -123,7 +150,12 @@ export class Room extends DurableObject<Env> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return json({ error: "upgrade_required" }, 426);
     }
-    this.sql.exec("INSERT OR IGNORE INTO meta (key, value) VALUES ('room_id', ?)", roomId.buffer);
+    // Bounds on what an unauthenticated caller can make this room hold.
+    const sockets = this.ctx.getWebSockets();
+    const pending = sockets.filter((ws) => (ws.deserializeAttachment() as SocketState | null)?.phase === "pending").length;
+    if (sockets.length >= MAX_SOCKETS || pending >= MAX_PENDING_SOCKETS || !this.allowUpgrade(request)) {
+      return json({ error: "rate_limited" }, 429);
+    }
 
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
@@ -133,6 +165,7 @@ export class Room extends DurableObject<Env> {
       nonce: encodeBase64Url(nonce),
       // The host the client dialled; its signature must cover the same value.
       host: new URL(request.url).host.toLowerCase(),
+      room: encodeBase64Url(roomId),
       issued_at: Date.now(),
     };
     server.serializeAttachment(state);
@@ -142,6 +175,45 @@ export class Room extends DurableObject<Env> {
       await this.ctx.storage.setAlarm(state.issued_at + AUTH_TIMEOUT_MS);
     }
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /** Counts this upgrade against the caller's address; false once the address is over its budget for the minute. */
+  private allowUpgrade(request: Request): boolean {
+    const address = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    const now = Date.now();
+    if (this.upgrades.size > 10_000) this.upgrades.clear();
+    const entry = this.upgrades.get(address);
+    if (!entry || now - entry.windowStart >= 60_000) {
+      this.upgrades.set(address, { windowStart: now, count: 1 });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= MAX_UPGRADES_PER_MINUTE;
+  }
+
+  /** Whether this room's tables exist, i.e. whether some key has created the room. */
+  private hasSchema(): boolean {
+    this.schemaReady ??=
+      this.sql.exec("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta'").toArray().length > 0;
+    return this.schemaReady;
+  }
+
+  /**
+   * Charges `cost` to the socket's budget. Returns false, after telling the
+   * client, if the socket is out of budget; a socket that keeps going is closed.
+   */
+  private charge(ws: WebSocket, state: SocketState & { phase: "ready" }, cost: number, cid: unknown): boolean {
+    const now = Date.now();
+    const tokens = Math.min(RATE_BURST, state.tokens + ((now - state.refilled_at) / 1000) * RATE_PER_SECOND);
+    if (tokens >= cost) {
+      ws.serializeAttachment({ ...state, tokens: tokens - cost, refilled_at: now, strikes: 0 } satisfies SocketState);
+      return true;
+    }
+    const strikes = state.strikes + 1;
+    ws.serializeAttachment({ ...state, tokens, refilled_at: now, strikes } satisfies SocketState);
+    if (strikes >= RATE_STRIKES) this.close(ws, Close.RATE_LIMITED, "rate limited");
+    else this.error(ws, "rate_limited", "slow down and retry", typeof cid === "string" ? cid : undefined);
+    return false;
   }
 
   /** Closes sockets that have not authenticated in time. */
@@ -184,11 +256,11 @@ export class Room extends DurableObject<Env> {
 
     switch (frame.t) {
       case "send":
-        return this.onSend(ws, pub, frame);
+        return this.charge(ws, state, 1, frame.cid) ? this.onSend(ws, pub, frame) : undefined;
       case "sync":
-        return this.onSync(ws, pub, frame);
+        return this.charge(ws, state, 2, undefined) ? this.onSync(ws, pub, frame) : undefined;
       case "append":
-        return this.onAppend(ws, pub, frame);
+        return this.charge(ws, state, 5, frame.cid) ? this.onAppend(ws, pub, frame) : undefined;
       default:
         return this.error(ws, "bad_frame", "unknown frame type");
     }
@@ -212,7 +284,9 @@ export class Room extends DurableObject<Env> {
 
     const pub = field(frame.pub, 32);
     const sig = field(frame.sig, 64);
-    const signed = pub && authResponse(decodeBase64Url(state.nonce)!, this.roomId(), pub, state.host);
+    const create = frame.create === true;
+    const roomId = decodeBase64Url(state.room)!;
+    const signed = pub && authResponse(decodeBase64Url(state.nonce)!, roomId, pub, state.host, create);
     if (!pub || !sig || !signed || !(await verifySigned(pub, sig, signed))) {
       return this.close(ws, Close.AUTH_FAILED, "authentication failed");
     }
@@ -220,15 +294,30 @@ export class Room extends DurableObject<Env> {
     // The first key to authenticate to a room with no log, saying it means to
     // create it, becomes its creator. A key that only meant to join must not
     // claim the room by accident and lock the real creator out.
-    const unclaimed = this.logHead() === null && this.meta("creator") === null;
-    if (unclaimed && frame.create !== true) return this.close(ws, Close.NO_ROOM, "no such room");
+    // Until that happens the room holds no storage at all: its tables are
+    // created here, by the first key that proves itself and asks to create.
+    if (!this.hasSchema()) {
+      if (!create) return this.close(ws, Close.NO_ROOM, "no such room");
+      ensureSchema(this.sql);
+      this.schemaReady = true;
+      this.setMeta("room_id", roomId.buffer);
+    }
+    // A log written under an earlier entry format cannot be extended or verified by current clients.
+    const stored = this.logHead();
+    if (stored && stored.entry.length !== ENTRY_BYTES) return this.close(ws, Close.OLD_ROOM, "room uses an older protocol version");
+    const unclaimed = stored === null && this.meta("creator") === null;
+    if (unclaimed && !create) return this.close(ws, Close.NO_ROOM, "no such room");
     if (unclaimed) this.setMeta("creator", pub.buffer);
     if (!this.isAuthorized(pub)) return this.close(ws, Close.NOT_MEMBER, "not a member");
 
+    const now = Date.now();
     ws.serializeAttachment({
       phase: "ready",
       pub: encodeBase64Url(pub),
-      connected_at: Date.now(),
+      connected_at: now,
+      tokens: RATE_BURST,
+      refilled_at: now,
+      strikes: 0,
     } satisfies SocketState);
     const head = this.logHead();
     this.send(ws, {
@@ -268,12 +357,19 @@ export class Room extends DurableObject<Env> {
     if (!(await verifySigned(pub, envelope.sig, envelope.signed))) {
       return this.error(ws, "bad_signature", "the envelope's signature does not verify", cid);
     }
+    if (Math.abs(envelope.sentAt - Date.now()) > MAX_CLOCK_SKEW_MS) {
+      return this.error(ws, "clock_skew", "sent_at is too far from the server's clock", cid);
+    }
     const msgId = (await sha256(envelope.signed)).slice(0, 16);
 
     // Synchronous from here: no other event runs between these checks and the insert.
     if (!this.isAuthorized(pub)) return this.close(ws, Close.NOT_MEMBER, "not a member");
     if (this.logHead() === null) return this.error(ws, "no_room", "append a GENESIS entry first", cid);
     if (envelope.epoch !== this.epoch()) return this.error(ws, "stale_epoch", "not the current epoch", cid);
+    // The sender must have seen every log entry: no sending in ignorance of a membership change.
+    if (!equal(envelope.logHead, this.logHead()!.hash)) {
+      return this.error(ws, "stale_log", "the envelope does not name the current log head", cid);
+    }
     if (this.rekeyPending()) return this.error(ws, "rekey_required", "append a REKEY entry first", cid);
     if (this.sql.exec("SELECT 1 FROM messages WHERE msg_id = ?", msgId.buffer).toArray().length > 0) {
       return this.error(ws, "duplicate", "this envelope is already stored", cid);
@@ -303,6 +399,12 @@ export class Room extends DurableObject<Env> {
     const logAfter = frame.log_after ?? -1; // absent: from the first entry
     const after = frame.msg_after ?? 0;
     const requested = frame.limit ?? SYNC_DEFAULT_LIMIT;
+    // Echoed on every frame of this replay, so the client can tell replay from a live push.
+    const id = frame.id;
+    if (id !== undefined && (typeof id !== "string" || id.length > MAX_CID_CHARS)) {
+      return this.error(ws, "bad_frame", `id must be a string of at most ${MAX_CID_CHARS} characters`);
+    }
+    const mark = id === undefined ? {} : { sync: id };
     if (logAfter !== -1 && !isCount(logAfter)) {
       return this.error(ws, "bad_frame", "log_after must be a non-negative integer or absent");
     }
@@ -313,7 +415,7 @@ export class Room extends DurableObject<Env> {
     const entries = this.sql
       .exec<{ seq: number; entry: ArrayBuffer }>("SELECT seq, entry FROM log WHERE seq > ? ORDER BY seq", logAfter)
       .toArray();
-    for (const row of entries) this.send(ws, this.logFrame(row.seq, new Uint8Array(row.entry), pub));
+    for (const row of entries) this.send(ws, { ...this.logFrame(row.seq, new Uint8Array(row.entry), pub), ...mark });
 
     // One row beyond the limit tells us whether more remain.
     const rows = this.sql
@@ -330,9 +432,19 @@ export class Room extends DurableObject<Env> {
         seq: row.seq,
         at: row.received_at,
         env: encodeBase64Url(new Uint8Array(row.envelope)),
+        ...mark,
       });
     }
-    this.send(ws, { t: "synced", log_head: this.logHead()?.seq ?? null, msg_head: this.msgHead(), more });
+    const replayed = rows.slice(0, limit);
+    this.send(ws, {
+      t: "synced",
+      log_head: this.logHead()?.seq ?? null,
+      msg_head: this.msgHead(),
+      // The last message this replay covered; the next page starts after it.
+      msg_through: replayed.length > 0 ? replayed[replayed.length - 1].seq : after,
+      more,
+      ...mark,
+    });
   }
 
   // ------------------------------------------------------------- membership
@@ -343,7 +455,7 @@ export class Room extends DurableObject<Env> {
     if (typeof cid !== "string" || cid.length > MAX_CID_CHARS) {
       return this.error(ws, "bad_frame", `cid must be a string of at most ${MAX_CID_CHARS} characters`);
     }
-    const entryBytes = field(frame.entry, 228);
+    const entryBytes = field(frame.entry, 260);
     const entry = entryBytes && parseEntry(entryBytes);
     if (!entryBytes || !entry || !equal(entry.roomId, this.roomId())) {
       return this.error(ws, "bad_entry", "entry is not a valid log entry for this room", cid);
@@ -372,11 +484,15 @@ export class Room extends DurableObject<Env> {
     // An entry that brings a key into the room carries that key's bundle, so
     // that members can wrap room keys for it. The bundle is signed by the key
     // itself; the server checks that only to keep garbage out.
+    if (Math.abs(entry.createdAt - Date.now()) > MAX_CLOCK_SKEW_MS) {
+      return this.error(ws, "clock_skew", "created_at is too far from the server's clock", cid);
+    }
     const bundleBytes = field(frame.bundle, 138);
     const parsedBundle = bundleBytes && parseBundle(bundleBytes);
     const bundle =
       parsedBundle &&
       equal(parsedBundle.ed25519, entry.subject) &&
+      equal(await sha256(parsedBundle.bytes), entry.bundleHash) &&
       (await verifySigned(parsedBundle.ed25519, parsedBundle.sig, parsedBundle.signed))
         ? parsedBundle
         : null;
@@ -531,11 +647,12 @@ export class Room extends DurableObject<Env> {
     }
 
     const addsKey = entry.op === Op.GENESIS || entry.op === Op.ADD;
+    if (!addsKey && !equal(entry.bundleHash, ZERO32)) return bad("this entry must not carry a bundle hash");
     if (addsKey ? bundle === null : bundleGiven) {
       return {
         ok: false,
         code: "bad_bundle",
-        message: addsKey ? "GENESIS and ADD need the subject's valid key bundle" : "this entry takes no bundle",
+        message: addsKey ? "GENESIS and ADD need the subject's key bundle, matching the entry's bundle hash" : "this entry takes no bundle",
       };
     }
 
@@ -584,7 +701,7 @@ export class Room extends DurableObject<Env> {
 
   /**
    * A `log` frame for one recipient: the entry, only that recipient's wraps,
-   * and, for an entry that added a key still in the room, that key's bundle.
+   * and, for the entry that added a current member, that member's bundle.
    */
   private logFrame(seq: number, entryBytes: Uint8Array, recipient: Bytes): Frame {
     const wraps = this.sql
@@ -598,8 +715,14 @@ export class Room extends DurableObject<Env> {
     const frame: Frame = { t: "log", seq, entry: encodeBase64Url(entryBytes), wraps };
     const entry = parseEntry(entryBytes)!;
     if (entry.op === Op.GENESIS || entry.op === Op.ADD) {
+      // Only the entry that brought the member in this time: an earlier ADD of
+      // someone since removed and added again committed to a different bundle.
       const rows = this.sql
-        .exec<{ bundle: ArrayBuffer }>("SELECT bundle FROM bundles WHERE pub = ?", entry.subject.buffer)
+        .exec<{ bundle: ArrayBuffer }>(
+          "SELECT b.bundle FROM bundles b JOIN members m ON m.pub = b.pub WHERE b.pub = ? AND m.added_seq = ?",
+          entry.subject.buffer,
+          seq,
+        )
         .toArray();
       if (rows.length > 0) frame.bundle = encodeBase64Url(new Uint8Array(rows[0].bundle));
     }

@@ -9,6 +9,9 @@
   },
   // SQLite-backed Durable Objects are the only kind available on the Workers Free plan.
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  // Requests to /room/* per client address, counted before any Durable Object is
+  // touched, so that flooding random room IDs is cut off at the edge.
+  "ratelimits": [{ "name": "ROOM_LIMITER", "namespace_id": "1001", "simple": { "limit": 300, "period": 60 } }],
   // The web client (web/, built by `npm run build:web`) as static assets.
   // Requests under /room/* always go to the Worker first (health and the
   // WebSocket), even if an asset of that name existed. Everything else is

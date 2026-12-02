@@ -30,6 +30,10 @@ export type SessionErrorCode =
   | "not_a_member"
   /** `leave`: the last admin of a room with other members cannot leave. */
   | "last_admin"
+  /** A first join was attempted without the room's genesis hash. */
+  | "genesis_required"
+  /** Non-fatal: a message named a log head this client cannot obtain; the server may be withholding entries. */
+  | "log_suspect"
   | "retries_exhausted"
   | "bad_argument"
   | (string & {});

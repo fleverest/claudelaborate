@@ -306,6 +306,7 @@ describe("a removed member with everything a dishonest server holds", () => {
           epoch: 4,
           roomKey: posing,
           allowedSenders: [alice.identity.ed25519Pub, carol.identity.ed25519Pub],
+          isLogHeadAcceptable: () => true,
           isSeen: () => false,
         }).catch((e: CryptoError) => e)) as CryptoError;
         expect(error.code).toBe("decrypt_failed");
@@ -762,7 +763,8 @@ describe("LIMITATION: a dishonest server can fork a member off before it sees th
       epoch: 4,
       roomKey: key,
       allowedSenders: [carol.identity.ed25519Pub],
-      isSeen: () => false,
+      isLogHeadAcceptable: () => true,
+          isSeen: () => false,
     });
     expect(new TextDecoder().decode(opened.body)).toBe("carol, after bob's removal");
 

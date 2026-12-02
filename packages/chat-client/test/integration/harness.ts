@@ -135,6 +135,7 @@ export function client(who: Person, roomId: string, options: Partial<SessionOpti
     socketFactory: factory,
     reconnectDelayMs: 20,
     requestTimeoutMs: 5_000,
+    allowUnpinnedJoin: true, // most tests join by bare room ID; genesis.test.ts covers the rule
     pingIntervalMs: 0,
     ...options,
   });

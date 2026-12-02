@@ -39,13 +39,22 @@ const query = <T extends Record<string, SqlStorageValue>>(room: RoomRef, sql: st
 const count = async (room: RoomRef, table: string): Promise<number> =>
   (await query<{ n: number }>(room, `SELECT COUNT(*) AS n FROM ${table}`))[0].n;
 
+/** The room's tables; empty until some key has created the room. */
+const tables = async (room: RoomRef): Promise<string[]> =>
+  (
+    await query<{ name: string }>(
+      room,
+      "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+  ).map((row) => row.name);
+
 const attachments = (room: RoomRef): Promise<SocketState[]> =>
   runInDurableObject(stubFor(room), (_room, state) =>
     state.getWebSockets().map((ws) => ws.deserializeAttachment() as SocketState),
   );
 
 /** A valid envelope from `who` in the fixture's current epoch. */
-const envelopeFrom = (fx: Fixture, who: Identity) => buildEnvelope(fx.room.bytes, fx.chain.epoch, who);
+const envelopeFrom = (fx: Fixture, who: Identity) => buildEnvelope(fx.room.bytes, fx.chain.epoch, who, { logHead: fx.chain.hash });
 
 describe("routing", () => {
   it("answers the health check with the room ID", async () => {
@@ -79,12 +88,17 @@ describe("routing", () => {
 });
 
 describe("schema", () => {
-  it("creates every table on first use", async () => {
-    const rows = await query<{ name: string }>(
-      newRoom(),
-      "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-    );
-    expect(rows.map((row) => row.name)).toEqual(["bundles", "log", "members", "messages", "meta", "wraps"]);
+  it("creates every table when a key creates the room, and nothing before", async () => {
+    const room = newRoom();
+    const alice = await newIdentity();
+    // None of these is a creation: a health check, an unauthenticated socket, a failed join.
+    await get(`/room/${room.id}/health`);
+    await open(room);
+    expect((await login(room, alice, false)).reply).toEqual(CLOSED(4404));
+    expect(await tables(room)).toEqual([]);
+
+    expect((await login(room, alice)).reply.t).toBe("ready");
+    expect(await tables(room)).toEqual(["bundles", "log", "members", "messages", "meta", "wraps"]);
   });
 });
 
@@ -110,7 +124,7 @@ describe("handshake", () => {
     const room = newRoom();
     const [alice, bob] = [await newIdentity(), await newIdentity()];
     expect((await login(room, bob, false)).reply).toEqual(CLOSED(4404));
-    expect(await count(room, "meta WHERE key = 'creator'")).toBe(0);
+    expect(await tables(room)).toEqual([]);
     expect((await login(room, alice)).reply.t).toBe("ready"); // the real creator is not locked out
     expect((await login(room, bob, false)).reply).toEqual(CLOSED(4403));
   });
@@ -179,8 +193,8 @@ describe("handshake", () => {
       const { client, nonce } = await open(room);
       client.post({ t: "auth", ...(await attempt({ nonce, room, alice, mallory })) });
       expect(await client.next()).toEqual(CLOSED(4401));
-      // A failed attempt claims nothing: the room is still free for its real creator.
-      expect(await count(room, "meta WHERE key = 'creator'")).toBe(0);
+      // A failed attempt claims nothing and stores nothing: the room is still free for its real creator.
+      expect(await tables(room)).toEqual([]);
     });
   });
 
@@ -509,6 +523,26 @@ describe("membership", () => {
         async (fx) => ({ ...(await fx.chain.build(OP.REMOVE, fx.people[0], { subject: fx.people[1] })), bundle: fx.people[1].bundle }),
       ],
       [
+        "that adds a key with a bundle other than the one it commits to",
+        "bad_bundle",
+        async (fx, x) => {
+          // A second, validly signed bundle of the same identity: what a server would substitute.
+          const built = await fx.chain.build(OP.ADD, fx.people[0], { subject: x, role: 1 });
+          const body = cat(x.bundle.slice(0, 34), randomBytes(32), x.bundle.slice(66, 74));
+          return { ...built, bundle: cat(body, await x.sign(body)) };
+        },
+      ],
+      [
+        "that removes a member but carries a bundle hash",
+        "bad_entry",
+        (fx) => fx.chain.build(OP.REMOVE, fx.people[0], { subject: fx.people[1], override: { bundleHash: randomBytes(32) } }),
+      ],
+      [
+        "dated an hour in the future",
+        "clock_skew",
+        (fx, x) => fx.chain.build(OP.ADD, fx.people[0], { subject: x, role: 1, override: { createdAt: Date.now() + 3_600_000 } }),
+      ],
+      [
         "missing one member's wrap",
         "bad_wraps",
         async (fx, x) => {
@@ -611,7 +645,7 @@ describe("messages", () => {
 
   it("stores the envelope exactly, with its sender, epoch and message ID", async () => {
     const fx = await roomWith(1);
-    const envelope = await buildEnvelope(fx.room.bytes, fx.chain.epoch, fx.people[0], { ciphertextBytes: 1040 });
+    const envelope = await buildEnvelope(fx.room.bytes, fx.chain.epoch, fx.people[0], { logHead: fx.chain.hash, ciphertextBytes: 1040 });
     const { seq } = await fx.clients[0].sendEnvelope(envelope);
     const [row] = await query<{ envelope: ArrayBuffer; msg_id: ArrayBuffer; epoch: number; sender: ArrayBuffer }>(
       fx.room,
@@ -626,7 +660,7 @@ describe("messages", () => {
 
   it("accepts an envelope of exactly the maximum size", async () => {
     const fx = await roomWith(1);
-    const envelope = await buildEnvelope(fx.room.bytes, 1, fx.people[0], { ciphertextBytes: 65_536 - 138 });
+    const envelope = await buildEnvelope(fx.room.bytes, 1, fx.people[0], { logHead: fx.chain.hash, ciphertextBytes: 65_536 - 170 });
     expect(envelope).toHaveLength(65_536);
     expect(await fx.clients[0].sendEnvelope(envelope)).toMatchObject({ t: "ack", seq: 1 });
   });
@@ -641,7 +675,7 @@ describe("messages", () => {
     const late = await join(fx.room, fx.people[1]);
     const all = await late.sync({ msg_after: 2, log_after: 1 });
     expect(all.msgs.map((msg) => [msg.seq, msg.env])).toEqual([3, 4, 5].map((seq) => [seq, b64(sent[seq - 1])]));
-    expect(all.synced).toEqual({ t: "synced", log_head: 1, msg_head: 5, more: false });
+    expect(all.synced).toEqual({ t: "synced", log_head: 1, msg_head: 5, msg_through: 5, more: false });
 
     const page = await late.sync({ msg_after: 0, log_after: 1, limit: 2 });
     expect(page.msgs.map((msg) => msg.seq)).toEqual([1, 2]);
@@ -658,15 +692,15 @@ describe("messages", () => {
       [
         "an envelope naming another member as sender",
         "sender_mismatch",
-        (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { claimedSender: fx.people[1].pub }),
+        (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { logHead: fx.chain.hash, claimedSender: fx.people[1].pub }),
       ],
-      ["another member's validly signed envelope", "sender_mismatch", (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[1])],
+      ["another member's validly signed envelope", "sender_mismatch", (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[1], { logHead: fx.chain.hash })],
       [
         "an envelope whose ciphertext was altered after signing",
         "bad_signature",
         async (fx) => {
-          const envelope = await buildEnvelope(fx.room.bytes, 2, fx.people[0]);
-          envelope[100] ^= 1;
+          const envelope = await buildEnvelope(fx.room.bytes, 2, fx.people[0], { logHead: fx.chain.hash });
+          envelope[120] ^= 1;
           return envelope;
         },
       ],
@@ -674,22 +708,41 @@ describe("messages", () => {
         "an envelope whose epoch was altered after signing",
         "bad_signature",
         async (fx) => {
-          const stale = await buildEnvelope(fx.room.bytes, 1, fx.people[0]);
+          const stale = await buildEnvelope(fx.room.bytes, 1, fx.people[0], { logHead: fx.chain.hash });
           stale[21] = 2;
           return stale;
         },
       ],
+      [
+        "an envelope naming an older log head",
+        "stale_log",
+        async (fx) => {
+          const genesis = (await query<{ hash: ArrayBuffer }>(fx.room, "SELECT hash FROM log WHERE seq = 0"))[0];
+          return buildEnvelope(fx.room.bytes, 2, fx.people[0], { logHead: new Uint8Array(genesis.hash) });
+        },
+      ],
+      ["an envelope naming a log head the room never had", "stale_log", (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { logHead: randomBytes(32) })],
+      [
+        "an envelope claiming a send time an hour ahead",
+        "clock_skew",
+        (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { logHead: fx.chain.hash, sentAt: Date.now() + 3_600_000 }),
+      ],
+      [
+        "an envelope claiming a send time an hour ago",
+        "clock_skew",
+        (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { logHead: fx.chain.hash, sentAt: Date.now() - 3_600_000 }),
+      ],
       ["an envelope for another room", "bad_envelope", (fx) => buildEnvelope(newRoom().bytes, 2, fx.people[0])],
-      ["an envelope from a past epoch", "stale_epoch", (fx) => buildEnvelope(fx.room.bytes, 1, fx.people[0])],
-      ["an envelope from a future epoch", "stale_epoch", (fx) => buildEnvelope(fx.room.bytes, 3, fx.people[0])],
-      ["an envelope shorter than the minimum", "bad_envelope", (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { ciphertextBytes: 79 })],
+      ["an envelope from a past epoch", "stale_epoch", (fx) => buildEnvelope(fx.room.bytes, 1, fx.people[0], { logHead: fx.chain.hash })],
+      ["an envelope from a future epoch", "stale_epoch", (fx) => buildEnvelope(fx.room.bytes, 3, fx.people[0], { logHead: fx.chain.hash })],
+      ["an envelope shorter than the minimum", "bad_envelope", (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { logHead: fx.chain.hash, ciphertextBytes: 79 })],
       [
         "an envelope over the maximum size",
         "bad_envelope",
-        (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { ciphertextBytes: 65_536 - 137 }),
+        (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { logHead: fx.chain.hash, ciphertextBytes: 65_536 - 169 }),
       ],
-      ["an unknown version", "bad_envelope", (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { version: 2 })],
-      ["a structure of another type", "bad_envelope", (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { type: 3 })],
+      ["an unknown version", "bad_envelope", (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { logHead: fx.chain.hash, version: 2 })],
+      ["a structure of another type", "bad_envelope", (fx) => buildEnvelope(fx.room.bytes, 2, fx.people[0], { logHead: fx.chain.hash, type: 3 })],
     ];
 
     it.each(cases)("%s (%s)", async (_label, code, build) => {
@@ -781,7 +834,7 @@ describe("outsiders get nothing", () => {
 
     const attempts: Frame[] = [
       { t: "sync", msg_after: 0 },
-      { t: "send", cid: "x", env: b64(await buildEnvelope(fx.room.bytes, fx.chain.epoch, mallory)) },
+      { t: "send", cid: "x", env: b64(await buildEnvelope(fx.room.bytes, fx.chain.epoch, mallory, { logHead: fx.chain.hash })) },
       await (async () => {
         const { entry, wraps } = await fx.chain.build(OP.ADD, mallory, { subject: mallory, role: 2 });
         return { t: "append", cid: "x", entry: b64(entry), wraps: wraps.map(b64) };
@@ -829,7 +882,7 @@ describe("outsiders get nothing", () => {
     const mine = await busyRoom();
     const theirs = await busyRoom();
     const alice = mine.people[0];
-    const foreign = await buildEnvelope(theirs.room.bytes, theirs.chain.epoch, alice);
+    const foreign = await buildEnvelope(theirs.room.bytes, theirs.chain.epoch, alice, { logHead: theirs.chain.hash });
     expect(await mine.clients[0].sendEnvelope(foreign)).toMatchObject({ t: "error", code: "bad_envelope" });
     const { entry, wraps, bundle } = await theirs.chain.build(OP.ADD, alice, { subject: alice, role: 2 });
     expect(await mine.clients[0].append(entry, wraps, bundle)).toMatchObject({ t: "error", code: "bad_entry" });
@@ -842,7 +895,8 @@ describe("hibernation", () => {
   it("keeps the Room free of per-socket fields", async () => {
     const fx = await roomWith(2);
     const fields = await runInDurableObject(stubFor(fx.room), (instance) => Object.keys(instance).sort());
-    expect(fields).toEqual(["ctx", "env", "sql"]);
+    // Two caches (does the schema exist; upgrades per address this minute), neither tied to a socket.
+    expect(fields).toEqual(["ctx", "env", "schemaReady", "sql", "upgrades"]);
   });
 
   it("keeps each socket's phase and key in its attachment", async () => {
@@ -894,5 +948,82 @@ describe("hibernation", () => {
     const good = await envelopeFrom(fx, alice);
     const reSigned = cat(good.slice(0, -64), await alice.sign(cat(randomBytes(1), good.slice(0, -64))));
     expect(await fx.clients[0].sendEnvelope(reSigned)).toMatchObject({ code: "bad_signature" });
+  });
+});
+
+describe("limits and hardening", () => {
+  it("covers the create flag with the auth signature", async () => {
+    const room = newRoom();
+    const alice = await newIdentity();
+    // Signed as a join, presented as a creation: the flag was changed in transit.
+    const { client, nonce } = await open(room);
+    client.post({ t: "auth", pub: alice.id, sig: b64(await alice.sign(authBody(nonce, room.bytes, alice.pub, HOST, false))), create: true });
+    expect(await client.next()).toEqual(CLOSED(4401));
+    expect(await tables(room)).toEqual([]);
+  });
+
+  it("marks replayed frames with the sync's id and says where the page ended", async () => {
+    const fx = await roomWith(2);
+    for (let i = 0; i < 3; i++) await fx.clients[0].sendEnvelope(await envelopeFrom(fx, fx.people[0]));
+    const bob = await join(fx.room, fx.people[1]);
+    bob.post({ t: "sync", id: "s1", msg_after: 0, limit: 2 });
+    const frames = [];
+    for (;;) {
+      const frame = await bob.next();
+      frames.push(frame);
+      if (frame.t === "synced") break;
+    }
+    expect(frames.map((frame) => frame.sync)).toEqual(frames.map(() => "s1"));
+    expect(frames.at(-1)).toMatchObject({ t: "synced", msg_through: 2, more: true, msg_head: 3 });
+    // A pushed frame carries no mark.
+    await fx.clients[0].sendEnvelope(await envelopeFrom(fx, fx.people[0]));
+    const pushed = await bob.next();
+    expect(pushed.t).toBe("msg");
+    expect(pushed).not.toHaveProperty("sync");
+    // An empty page ends where it started.
+    expect((await bob.sync({ msg_after: 4 })).synced.msg_through).toBe(4);
+  });
+
+  it("attaches a member's bundle only to the entry that brought them in this time", async () => {
+    const fx = await roomWith(2);
+    const [alice, bob] = fx.people;
+    await fx.chain.append(fx.clients[0], OP.REMOVE, alice, { subject: bob });
+    await fx.chain.append(fx.clients[0], OP.ADD, alice, { subject: bob, role: 1 });
+    const { logs } = await fx.clients[0].sync();
+    // seq 1 was bob's first ADD (no longer current), seq 3 his second.
+    expect(logs.map((frame) => (frame.bundle ? frame.seq : null))).toEqual([0, null, null, 3]);
+  });
+
+  it("refuses, with its own close code, a room whose log was written under the old entry format", async () => {
+    const fx = await roomWith(1);
+    await runInDurableObject(stubFor(fx.room), (_room, state) => {
+      state.storage.sql.exec("UPDATE log SET entry = ? WHERE seq = 0", new Uint8Array(228).buffer);
+    });
+    expect((await login(fx.room, fx.people[0])).reply).toEqual(CLOSED(4410));
+  });
+
+  it("refuses frames from a socket that is over its budget, then closes it", async () => {
+    const fx = await roomWith(1);
+    const client = fx.clients[0];
+    const replies: string[] = [];
+    // Cheap frames, far more than the burst allows.
+    for (let i = 0; i < 200; i++) client.post({ t: "sync", limit: 0, id: String(i) });
+    for (;;) {
+      const frame = await client.next();
+      replies.push(frame.t === "error" ? frame.code : frame.t);
+      if (frame.t === "close") {
+        expect(frame.code).toBe(4429);
+        break;
+      }
+    }
+    expect(replies).toContain("rate_limited");
+    expect(replies.filter((reply) => reply === "synced").length).toBeLessThan(60);
+  });
+
+  it("refuses further unauthenticated sockets once a room has too many pending", async () => {
+    const room = newRoom();
+    for (let i = 0; i < 64; i++) await open(room);
+    const response = await exports.default.fetch(`https://${HOST}/room/${room.id}/ws`, { headers: { Upgrade: "websocket" } });
+    expect(response.status).toBe(429);
   });
 });

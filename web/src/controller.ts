@@ -64,6 +64,7 @@ const NETWORK_CODES = new Set(["disconnected", "timeout", "closed"]);
 export class RoomController {
   /** `b64u` hash of the room's GENESIS entry, once known; goes into the room link. */
   genesis: string | null = null;
+  private waitingChecks = 0;
   readonly room: string;
   phase: RoomPhase = "starting";
   /** Why the server refused us while `waiting`: "not_member" or "no_room". */
@@ -236,7 +237,10 @@ export class RoomController {
         this.wasWaiting = true;
         this.waitingReason = code;
         this.phase = "waiting";
-        this.scheduleRetry(this.options.pollMs ?? 15_000);
+        // Check often at first, then less: every check wakes the room on the server.
+        this.waitingChecks += 1;
+        const base = this.options.pollMs ?? 15_000;
+        this.scheduleRetry(Math.min(base * 1.5 ** Math.max(0, this.waitingChecks - 4), Math.max(base, 120_000)));
         this.changed();
       } else if (NETWORK_CODES.has(code)) {
         this.error = { code, message: error.message };

@@ -132,20 +132,22 @@ export function fakeServer(dump: RoomDump, options: FakeServerOptions = {}): { f
           if (frame.t === "auth") {
             emit({ t: "ready", epoch: 0, rekey_pending: false, log_head: logUpTo, log_hash: "", msg_head: msgHead });
           } else if (frame.t === "sync") {
+            // A replay is marked with the request's id, as the real server does.
+            const mark = frame.id === undefined ? {} : { sync: frame.id };
             const after = typeof frame.log_after === "number" ? frame.log_after : -1;
             for (const row of log.filter((r) => r.seq > after)) {
               const entry = parseEntry(row.entry);
               const out: Frame = { t: "log", seq: row.seq, entry: b64u(row.entry), wraps: wrapsFor(row.seq).map(b64u) };
               const bundle = dump.bundles.get(b64u(entry.subject));
               if ((entry.op === Op.GENESIS || entry.op === Op.ADD) && bundle) out.bundle = b64u(bundle);
-              emit(out);
+              emit({ ...out, ...mark });
             }
             const msgAfter = typeof frame.msg_after === "number" ? frame.msg_after : 0;
             const limit = typeof frame.limit === "number" ? frame.limit : 200;
             const page = dump.messages.filter((m) => m.seq > msgAfter).slice(0, limit);
-            for (const m of page) emit({ t: "msg", seq: m.seq, at: m.at, env: b64u(m.env) });
+            for (const m of page) emit({ t: "msg", seq: m.seq, at: m.at, env: b64u(m.env), ...mark });
             const more = dump.messages.some((m) => m.seq > (page.at(-1)?.seq ?? msgAfter)) && limit > 0;
-            emit({ t: "synced", log_head: logUpTo, msg_head: msgHead, more });
+            emit({ t: "synced", log_head: logUpTo, msg_head: msgHead, msg_through: page.at(-1)?.seq ?? msgAfter, more, ...mark });
             if (!pushed && !more) {
               pushed = true;
               // Synchronously after `synced`: these arrive before the session has gone live.
@@ -269,8 +271,8 @@ export async function bruteForce(input: BruteForceInput): Promise<BruteForceResu
   const plaintexts: { index: number; text: string }[] = [];
   for (const [index, envelope] of input.envelopes.entries()) {
     const header = peekEnvelope(envelope);
-    const aad = envelope.slice(0, 74);
-    const ciphertext = envelope.slice(74, envelope.length - 64);
+    const aad = envelope.slice(0, 106);
+    const ciphertext = envelope.slice(106, envelope.length - 64);
     let opened = false;
     for (const key of keys) {
       for (const epoch of new Set([header.epoch, key.epoch, ...input.epochs])) {

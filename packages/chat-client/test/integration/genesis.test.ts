@@ -6,7 +6,7 @@
  */
 import { b64u, emptyLog, fromB64u, Kind, Op, prepareEntry, sealMessage, verifyKeyBundle } from "chat-crypto";
 import { describe, expect, it } from "vitest";
-import { formatRoomRef, MemoryStore, parseRoomRef, RoomSession } from "../../src/index.js";
+import { formatRoomRef, MemoryStore, parseRoomRef, RoomSession, type SessionOptions } from "../../src/index.js";
 import { fakeServer, type RoomDump } from "./adversary.js";
 import { client, person, type Person, roomWith, SERVER } from "./harness.js";
 
@@ -36,6 +36,7 @@ async function fabricatedRoom(roomId: string, victim: Person): Promise<RoomDump>
     kind: Kind.TEXT,
     body: new TextEncoder().encode("welcome, say anything"),
     parent: new Uint8Array(16),
+    logHead: add.state.headHash,
   });
   const recipient = (wrap: Uint8Array) => wrap.slice(0, 32);
   const epochOf = (wrap: Uint8Array) => new DataView(wrap.buffer, wrap.byteOffset).getUint32(32);
@@ -53,7 +54,7 @@ async function fabricatedRoom(roomId: string, victim: Person): Promise<RoomDump>
   };
 }
 
-function joinVia(dump: RoomDump, who: Person, roomId: string) {
+function joinVia(dump: RoomDump, who: Person, roomId: string, extra: Partial<SessionOptions> = {}) {
   const session = new RoomSession({
     serverUrl: SERVER,
     roomId,
@@ -63,6 +64,7 @@ function joinVia(dump: RoomDump, who: Person, roomId: string) {
     socketFactory: fakeServer(dump).factory,
     reconnect: false,
     pingIntervalMs: 0,
+    ...extra,
   });
   const texts: (string | null)[] = [];
   session.on("message", (message) => texts.push(message.text));
@@ -104,6 +106,23 @@ describe("room references", () => {
     expect(wrong.session.availableEpochs).toEqual([]);
   });
 
+  it("a first join needs the genesis hash; a later connect with stored state does not", async () => {
+    const [alice, bob] = await Promise.all([person("alice"), person("bob")]);
+    const { roomId, admin } = await roomWith(alice, [bob]);
+
+    const bare = client(bob, roomId, { allowUnpinnedJoin: false });
+    await expect(bare.session.connect()).rejects.toMatchObject({ code: "genesis_required" });
+    expect(bare.tap.sockets).toEqual([]); // refused before any socket was opened
+
+    const first = client(bob, formatRoomRef(roomId, admin.session.genesisHash), { allowUnpinnedJoin: false });
+    await first.session.connect();
+    first.session.close();
+    // The same device later: the pinned head stands in for the hash.
+    const later = client(bob, roomId, { allowUnpinnedJoin: false, store: first.store });
+    await later.session.connect();
+    expect(later.session.state).toBe("ready");
+  });
+
   it("a genesisHash option that disagrees with the reference is refused up front", async () => {
     const alice = await person("alice");
     const roomId = b64u(crypto.getRandomValues(new Uint8Array(16)));
@@ -113,13 +132,19 @@ describe("room references", () => {
 });
 
 describe("a server that fabricates a room under a real room's ID", () => {
-  it("is believed by a first-time joiner who has only the room ID", async () => {
-    // This is the gap the reference closes: the fabricated log is internally
-    // consistent, so a client with no anchor accepts it and would go on to
-    // encrypt to a key the server chose.
+  it("is believed by a first-time joiner who has only the room ID, which is why a bare ID is refused by default", async () => {
+    // The fabricated log is internally consistent, so a client with no anchor
+    // accepts it and would go on to encrypt to a key the server chose. Only the
+    // explicit, unsafe opt-out lets a session try.
     const [alice, victim] = await Promise.all([person("alice"), person("victim")]);
     const { roomId } = await roomWith(alice, [victim]);
-    const { session, texts } = joinVia(await fabricatedRoom(roomId, victim), victim, roomId);
+    const dump = await fabricatedRoom(roomId, victim);
+    const refused = joinVia(dump, victim, roomId);
+    await expect(refused.session.connect()).rejects.toMatchObject({ code: "genesis_required" });
+    expect(refused.session.state).toBe("failed");
+    expect(refused.texts).toEqual([]);
+
+    const { session, texts } = joinVia(dump, victim, roomId, { allowUnpinnedJoin: true });
     await session.connect();
     expect(texts).toEqual(["welcome, say anything"]);
     expect(session.members.has(alice.identity.id)).toBe(false);

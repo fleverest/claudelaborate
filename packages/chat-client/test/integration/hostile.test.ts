@@ -150,7 +150,12 @@ describe("hostile server: keys and bundles", () => {
     expect(b.messages).toEqual([]);
     expect(b.rejected).toMatchObject([{ code: "no_key", claimedEpoch: 2 }]);
     expect(b.store.getRoomKeys()).toEqual([]);
-    await expect(b.session.sendText("x")).rejects.toMatchObject({ code: "no_key" });
+    // Bob cannot read epoch 2, but he is not stuck: to send he rotates to a key of his own making.
+    const sent = await b.session.sendText("x");
+    expect(sent.epoch).toBe(3);
+    expect(b.session.availableEpochs).toEqual([3]);
+    await until(() => a.messages.some((m) => m.text === "x"));
+    expect(a.session.epoch).toBe(3);
   });
 
   it("discards a wrap that was tampered with", async () => {
@@ -192,7 +197,7 @@ describe("hostile server: keys and bundles", () => {
     b2.tap.inbound = (frame) => (frame.t === "log" && frame.seq === 2 ? { ...frame, bundle: b64u(spliced) } : frame);
     await b2.session.connect();
     expect(b2.errors.map((e) => e.code)).toEqual(["bad_bundle"]);
-    expect(b2.errors[0].message).toContain("bad_signature");
+    expect(b2.errors[0].message).toContain("not the bundle the log entry commits to");
     void a;
   });
 
@@ -207,7 +212,7 @@ describe("hostile server: keys and bundles", () => {
     const b2 = client(bob, roomId, { store });
     b2.tap.inbound = (frame) => (frame.t === "log" && frame.seq === 0 ? { ...frame, bundle: b64u(older) } : frame);
     await b2.session.connect();
-    expect(b2.errors[0]?.message).toContain("stale_bundle");
+    expect(b2.errors[0]?.message).toContain("not the bundle the log entry commits to");
     expect(b2.session.bundleOf(alice.identity.id)?.createdAt).not.toBe(1);
   });
 });
@@ -235,13 +240,13 @@ describe("hostile server: messages", () => {
     const key = keyOf(a.session, a.session.epoch);
 
     // 1. Carol's real message, with the sender field rewritten to alice.
-    const real = await sealMessage({ identity: carol.identity, roomKey: key, kind: 1, body: new TextEncoder().encode("from carol"), parent: new Uint8Array(16) });
+    const real = await sealMessage({ identity: carol.identity, roomKey: key, kind: 1, body: new TextEncoder().encode("from carol"), parent: new Uint8Array(16), logHead: a.session.logState.headHash });
     const relabeled = real.envelope.slice();
     relabeled.set(alice.identity.ed25519Pub, 22);
     b.current().deliver({ t: "msg", seq: 100, at: 0, env: b64u(relabeled) });
 
     // 2. A non-member who somehow holds the room key, signing as herself.
-    const outsider = await sealMessage({ identity: mallory.identity, roomKey: key, kind: 1, body: new TextEncoder().encode("hi"), parent: new Uint8Array(16) });
+    const outsider = await sealMessage({ identity: mallory.identity, roomKey: key, kind: 1, body: new TextEncoder().encode("hi"), parent: new Uint8Array(16), logHead: a.session.logState.headHash });
     b.current().deliver({ t: "msg", seq: 101, at: 0, env: b64u(outsider.envelope) });
 
     await until(() => b.rejected.length === 2);
@@ -255,7 +260,7 @@ describe("hostile server: messages", () => {
       return frame;
     };
     await b2.session.connect();
-    expect(b2.rejected.map((r) => r.code)).toEqual(["sender_not_allowed"]);
+    expect(b2.rejected.map((r) => r.code)).toEqual(["not_current_member"]);
     void c;
   });
 
@@ -265,7 +270,7 @@ describe("hostile server: messages", () => {
     b.tap.inbound = (frame) => {
       if (frame.t !== "msg") return frame;
       const env = fromB64u(frame.env);
-      env[80] ^= 1;
+      env[120] ^= 1; // inside the ciphertext
       return { ...frame, env: b64u(env) };
     };
     await a.session.sendText("tampered");
@@ -333,7 +338,7 @@ describe("hostile server: messages", () => {
     await b.session.appendEntry({ op: Op.LEAVE });
     await until(() => a.session.rekeyPending && c.session.rekeyPending);
     // Bob, gone, still holds the epoch key; a dishonest server relays his message.
-    const late = await sealMessage({ identity: bob.identity, roomKey: key, kind: 1, body: new TextEncoder().encode("ghost"), parent: new Uint8Array(16) });
+    const late = await sealMessage({ identity: bob.identity, roomKey: key, kind: 1, body: new TextEncoder().encode("ghost"), parent: new Uint8Array(16), logHead: c.session.logState.headHash });
     c.current().deliver({ t: "msg", seq: 500, at: 0, env: b64u(late.envelope) });
     await until(() => c.rejected.length === 1);
     expect(c.rejected[0].code).toBe("rekey_pending");

@@ -83,6 +83,13 @@ export async function main(argv: string[], out: (line: string) => void = console
     case "init": {
       const me = await createKeyFile(keyFile, { passphrase, overwrite: values.force });
       out(`created ${keyFile}${passphrase ? " (passphrase-protected)" : " (mode 0600, no passphrase)"}`);
+      if (!passphrase) {
+        console.error(
+          "warning: the private key is stored unencrypted, protected only by file permissions. " +
+            "Anyone who can read this file can read this identity's rooms and sign as it. " +
+            "Use --passphrase-env NAME to encrypt it if the passphrase can be supplied at start.",
+        );
+      }
       out(`id:          ${me.id}`);
       out(`fingerprint: ${me.fingerprint}`);
       out(`bundle:      ${me.bundleText}`);

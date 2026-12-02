@@ -10,9 +10,7 @@ import { sign, verify } from "./sig.js";
 /**
  * The host to sign for a URL the client dialled: `URL.host`, lowercased. This
  * includes the port unless it is the scheme's default, which matches what the
- * server computes (`new URL(request.url).host`). See the report on §7: for a
- * non-TLS URL on port 80 this omits ":80" although §7 literally says to
- * include any port other than 443.
+ * server computes (`new URL(request.url).host`), as §7 specifies.
  */
 export function authHost(url: string | URL): string {
   return new URL(url).host.toLowerCase();
@@ -27,17 +25,27 @@ function checkHost(host: string): Bytes {
   return bytes;
 }
 
+/** What an auth response commits to. `create` is true when the client is willing to create the room (§7). */
+export interface AuthFields {
+  nonce: Uint8Array;
+  roomId: Uint8Array | null;
+  pub: Uint8Array;
+  host: string;
+  create?: boolean;
+}
+
 /**
- * The signed bytes of §7: `0x01 0x04 || nonce || room_id || pub || host_len || host`.
- * `roomId` is null for an HTTP session, which encodes as 16 zero bytes.
+ * The signed bytes of §7: `0x01 0x04 || nonce || room_id || pub || flags || host_len || host`.
+ * `roomId` is null for a session not tied to a room, which encodes as 16 zero bytes.
  */
-export function authResponse(fields: { nonce: Uint8Array; roomId: Uint8Array | null; pub: Uint8Array; host: string }): Bytes {
+export function authResponse(fields: AuthFields): Bytes {
   expectBytes(fields.nonce, 32, "nonce");
   const roomId = fields.roomId ?? new Uint8Array(ROOM_ID_BYTES);
   expectBytes(roomId, ROOM_ID_BYTES, "roomId");
   expectBytes(fields.pub, 32, "pub");
   const host = checkHost(fields.host);
-  return concat(Uint8Array.of(VERSION, TYPE_AUTH), fields.nonce, roomId, fields.pub, Uint8Array.of(host.length), host);
+  const flags = fields.create ? 0x01 : 0x00;
+  return concat(Uint8Array.of(VERSION, TYPE_AUTH), fields.nonce, roomId, fields.pub, Uint8Array.of(flags, host.length), host);
 }
 
 /**
@@ -46,7 +54,7 @@ export function authResponse(fields: { nonce: Uint8Array; roomId: Uint8Array | n
  */
 export async function signAuthResponse(
   identity: Identity,
-  fields: { nonce: Uint8Array; roomId: Uint8Array | null; host: string },
+  fields: Omit<AuthFields, "pub">,
 ): Promise<Bytes> {
   return sign(identity, authResponse({ ...fields, pub: identity.ed25519Pub }));
 }
@@ -54,7 +62,7 @@ export async function signAuthResponse(
 /** Verifies an auth response signature (for tests and for anyone playing the server role). */
 export async function verifyAuthResponse(
   sig: Uint8Array,
-  fields: { nonce: Uint8Array; roomId: Uint8Array | null; pub: Uint8Array; host: string },
+  fields: AuthFields,
 ): Promise<boolean> {
   return verify(fields.pub, sig, authResponse(fields));
 }

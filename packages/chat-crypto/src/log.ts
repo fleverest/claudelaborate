@@ -10,8 +10,8 @@ import { ROOM_ID_BYTES, type RoomKey, generateRoomKey } from "./roomkey.js";
 import { sign, verify } from "./sig.js";
 import { type WrapItem, wrapRoomKeys } from "./wrap.js";
 
-export const ENTRY_BYTES = 228;
-const SIGNED_BYTES = 164;
+export const ENTRY_BYTES = 260;
+const SIGNED_BYTES = 196;
 const ZERO32 = new Uint8Array(32);
 const MAX_U32 = 0xffff_ffff;
 
@@ -36,16 +36,18 @@ export interface Entry {
   keyCommit: Bytes;
   subject: Bytes;
   role: number;
-  /** Bytes 0–163, covered by `sig`. */
+  /** `H(key bundle)` of the subject for GENESIS and ADD; zeros otherwise. */
+  bundleHash: Bytes;
+  /** Bytes 0–195, covered by `sig`. */
   signed: Bytes;
   sig: Bytes;
-  /** All 228 bytes. */
+  /** All 260 bytes. */
   bytes: Bytes;
 }
 
 export function parseEntry(bytes: Uint8Array): Entry {
   if (!(bytes instanceof Uint8Array) || bytes.length !== ENTRY_BYTES) {
-    throw new CryptoError("malformed", "a log entry is 228 bytes");
+    throw new CryptoError("malformed", "a log entry is 260 bytes");
   }
   if (bytes[0] !== VERSION || bytes[1] !== TYPE_ENTRY) throw new CryptoError("malformed", "not a v1 log entry");
   return {
@@ -59,6 +61,7 @@ export function parseEntry(bytes: Uint8Array): Entry {
     keyCommit: bytes.slice(99, 131),
     subject: bytes.slice(131, 163),
     role: bytes[163],
+    bundleHash: bytes.slice(164, SIGNED_BYTES),
     signed: bytes.slice(0, SIGNED_BYTES),
     sig: bytes.slice(SIGNED_BYTES),
     bytes: copy(bytes),
@@ -77,6 +80,8 @@ export interface EntryFields {
   subject?: Uint8Array;
   /** Defaults to 0. */
   role?: number;
+  /** Defaults to 32 zero bytes. */
+  bundleHash?: Uint8Array;
 }
 
 /**
@@ -89,6 +94,8 @@ export async function buildEntry(identity: Identity, fields: EntryFields): Promi
   expectBytes(fields.keyCommit, 32, "keyCommit");
   const subject = fields.subject ?? ZERO32;
   expectBytes(subject, 32, "subject");
+  const bundleHash = fields.bundleHash ?? ZERO32;
+  expectBytes(bundleHash, 32, "bundleHash");
   const body = concat(
     Uint8Array.of(VERSION, TYPE_ENTRY),
     fields.roomId,
@@ -101,11 +108,15 @@ export async function buildEntry(identity: Identity, fields: EntryFields): Promi
     fields.keyCommit,
     subject,
     Uint8Array.of(fields.role ?? 0),
+    bundleHash,
   );
   return concat(body, await sign(identity, body));
 }
 
 export const verifyEntrySignature = (entry: Entry): Promise<boolean> => verify(entry.signer, entry.sig, entry.signed);
+
+/** `H(bundle)`, the value a GENESIS or ADD entry carries for its subject's key bundle. */
+export const bundleHash = (bundle: Uint8Array): Promise<Bytes> => entryHash(bundle);
 
 export const entryHash = async (bytes: Uint8Array): Promise<Bytes> =>
   new Uint8Array(await crypto.subtle.digest("SHA-256", copy(bytes)));
@@ -147,6 +158,8 @@ export interface LogState {
   readonly rekeyPending: boolean;
   /** `epochs[n - 1]` describes epoch n. */
   readonly epochs: readonly EpochInfo[];
+  /** `hashes[seq]` is the hash of entry `seq`. */
+  readonly hashes: readonly Bytes[];
 }
 
 export function emptyLog(roomId: Uint8Array): LogState {
@@ -160,7 +173,22 @@ export function emptyLog(roomId: Uint8Array): LogState {
     members: new Map(),
     rekeyPending: false,
     epochs: [],
+    hashes: [],
   };
+}
+
+/** The `seq` of the verified entry whose hash is `hash`, or -1 if this log has no such entry. */
+export function seqOfEntry(state: LogState, hash: Uint8Array): number {
+  for (let seq = state.hashes.length - 1; seq >= 0; seq--) if (equal(state.hashes[seq], hash)) return seq;
+  return -1;
+}
+
+/** The epoch in effect right after entry `seq`, or 0 if `seq` is outside the verified log. */
+export function epochAtSeq(state: LogState, seq: number): number {
+  if (!Number.isInteger(seq) || seq < 0 || seq > state.seq) return 0;
+  let epoch = 0;
+  for (const info of state.epochs) if (info.startSeq <= seq) epoch = info.epoch;
+  return epoch;
 }
 
 export const roleOf = (state: LogState, pub: Uint8Array): number => state.members.get(b64u(pub)) ?? Role.NONE;
@@ -258,6 +286,11 @@ export async function applyEntry(state: LogState, bytes: Uint8Array): Promise<Lo
   if (after.size > 0 && ![...after.values()].includes(Role.ADMIN)) {
     throw invalid(seq, "the room would be left without an admin");
   }
+  // An entry that brings a key in commits to that key's bundle; no other entry names one.
+  const addsKey = entry.op === Op.GENESIS || entry.op === Op.ADD;
+  if (addsKey === isZero(entry.bundleHash)) {
+    throw invalid(seq, addsKey ? "GENESIS and ADD must carry the subject's bundle hash" : "this entry must not carry a bundle hash");
+  }
 
   const rotating = rotates(entry.op);
   let epochs = state.epochs;
@@ -278,15 +311,17 @@ export async function applyEntry(state: LogState, bytes: Uint8Array): Promise<Lo
     if (!equal(entry.keyCommit, state.keyCommit)) throw invalid(seq, "a non-rotating entry must repeat the key_commit");
   }
 
+  const headHash = await entryHash(entry.bytes);
   return {
     roomId: state.roomId,
     seq,
-    headHash: await entryHash(entry.bytes),
+    headHash,
     epoch: entry.epoch,
     keyCommit: entry.keyCommit,
     members: after,
     rekeyPending: entry.op === Op.LEAVE ? true : rotating ? false : state.rekeyPending,
     epochs,
+    hashes: [...state.hashes, headHash],
   };
 }
 
@@ -367,6 +402,13 @@ export async function prepareEntry(
   const roomKey = rotating ? await generateRoomKey(state.roomId, epoch) : null;
   const subject = op === Op.GENESIS || op === Op.LEAVE ? identity.ed25519Pub : (request.subject ?? ZERO32);
   const role = op === Op.GENESIS ? Role.ADMIN : (request.role ?? Role.NONE);
+  const bundle = (pub: Bytes): VerifiedKeyBundle => {
+    const found = request.bundleFor?.(pub);
+    if (!found || !equal(found.ed25519Pub, pub)) throw new TypeError(`no verified key bundle for ${b64u(pub)}`);
+    return found;
+  };
+  const carriesBundle = op === Op.GENESIS || op === Op.ADD;
+  const subjectBundle = carriesBundle ? copy(bundle(copy(subject)).bytes) : null;
   const entry = await buildEntry(identity, {
     roomId: state.roomId,
     seq: state.seq + 1,
@@ -377,16 +419,12 @@ export async function prepareEntry(
     keyCommit: roomKey ? roomKey.commit : state.keyCommit,
     subject,
     role,
+    bundleHash: subjectBundle ? await entryHash(subjectBundle) : undefined,
   });
   const next = await applyEntry(state, entry);
 
   if (request.history?.length && op !== Op.ADD) throw new TypeError("history keys can only be sent with ADD");
   const items: WrapItem[] = [];
-  const bundle = (pub: Bytes): VerifiedKeyBundle => {
-    const found = request.bundleFor?.(pub);
-    if (!found || !equal(found.ed25519Pub, pub)) throw new TypeError(`no verified key bundle for ${b64u(pub)}`);
-    return found;
-  };
   if (roomKey) {
     for (const pub of membersAtEpochStart(next, epoch)) items.push({ roomKey, recipient: bundle(pub) });
   }
@@ -399,8 +437,7 @@ export async function prepareEntry(
     items.push({ roomKey: old, recipient: bundle(copy(subject)) });
   }
   const wraps = items.length ? await wrapRoomKeys({ roomId: state.roomId, signer: identity.ed25519Pub, items }) : [];
-  const carriesBundle = op === Op.GENESIS || op === Op.ADD;
-  return { entry, wraps, roomKey, state: next, bundle: carriesBundle ? copy(bundle(copy(subject)).bytes) : null };
+  return { entry, wraps, roomKey, state: next, bundle: subjectBundle };
 }
 
 /**

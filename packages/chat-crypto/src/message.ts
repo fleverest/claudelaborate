@@ -8,14 +8,16 @@ import { type Identity, TYPE_ENVELOPE, VERSION } from "./identity.js";
 import { ROOM_ID_BYTES, type RoomKey, deriveMessageKey } from "./roomkey.js";
 import { SIGNATURE_BYTES, sign, verify } from "./sig.js";
 
-export const HEADER_BYTES = 74;
+export const HEADER_BYTES = 106;
+const LOG_HEAD_OFFSET = 62;
+const NONCE_OFFSET = 94;
 export const MSG_ID_BYTES = 16;
 export const MAX_ENVELOPE_BYTES = 65_536;
 export const MAX_BODY_BYTES = 60_000;
 const PAYLOAD_HEADER_BYTES = 21;
 const PAD_BLOCK = 64;
 const TAG_BYTES = 16;
-/** Header, the smallest payload (64) with its tag, and the signature: 218. */
+/** Header, the smallest payload (64) with its tag, and the signature: 250. */
 export const MIN_ENVELOPE_BYTES = HEADER_BYTES + PAD_BLOCK + TAG_BYTES + SIGNATURE_BYTES;
 
 export const Kind = { TEXT: 0x01, JSON: 0x02 } as const;
@@ -78,6 +80,8 @@ export interface EnvelopeHeader {
   epoch: number;
   sender: Bytes;
   sentAt: number;
+  /** Hash of the newest log entry the sender had verified when it sent this (§4.1). */
+  logHead: Bytes;
   nonce: Bytes;
 }
 
@@ -96,7 +100,8 @@ export function peekEnvelope(bytes: Uint8Array): EnvelopeHeader {
     epoch: readU32(bytes, 18),
     sender: bytes.slice(22, 54),
     sentAt: readU64(bytes, 54),
-    nonce: bytes.slice(62, 74),
+    logHead: bytes.slice(LOG_HEAD_OFFSET, NONCE_OFFSET),
+    nonce: bytes.slice(NONCE_OFFSET, HEADER_BYTES),
   };
 }
 
@@ -124,9 +129,12 @@ export async function sealMessage(options: {
   body: Uint8Array;
   /** `msg_id` of the newest message received in this room; zeros for none. */
   parent: Uint8Array;
+  /** Hash of the newest entry of the sender's verified log. Tells receivers which log the sender was on. */
+  logHead: Uint8Array;
   sentAt?: number;
 }): Promise<SealedMessage> {
   const { identity, roomKey } = options;
+  expectBytes(options.logHead, 32, "logHead");
   const payload = encodePayload({ kind: options.kind, parent: options.parent, body: options.body });
   const header = concat(
     Uint8Array.of(VERSION, TYPE_ENVELOPE),
@@ -134,11 +142,12 @@ export async function sealMessage(options: {
     u32(roomKey.epoch),
     identity.ed25519Pub,
     u64(options.sentAt ?? Date.now()),
+    options.logHead,
     randomBytes(12),
   );
   const key = await deriveMessageKey(roomKey, identity.ed25519Pub);
   const ciphertext = new Uint8Array(
-    await crypto.subtle.encrypt({ name: "AES-GCM", iv: header.slice(62, 74), additionalData: header }, key, payload),
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv: header.slice(NONCE_OFFSET, HEADER_BYTES), additionalData: header }, key, payload),
   );
   const signed = concat(header, ciphertext);
   if (signed.length + SIGNATURE_BYTES > MAX_ENVELOPE_BYTES) throw new CryptoError("too_large", "envelope too large");
@@ -160,6 +169,13 @@ export interface OpenExpectations {
    * `membersAtEpochStart(log, epoch)`.
    */
   allowedSenders: Iterable<Uint8Array>;
+  /**
+   * Decides whether the log head the sender named is acceptable: an entry of
+   * the caller's verified log that lies in `epoch`, and for a message pushed
+   * live, one no older than the caller's head when it arrived (§4.4 step 3).
+   * Must return exactly `true` to pass.
+   */
+  isLogHeadAcceptable: (logHead: Bytes) => boolean | Promise<boolean>;
   /** Returns true if `msgId` was already accepted in this room (§4.4 step 5). */
   isSeen: (msgId: Bytes) => boolean | Promise<boolean>;
 }
@@ -169,6 +185,8 @@ export interface OpenedMessage extends Payload {
   roomId: Bytes;
   epoch: number;
   sender: Bytes;
+  /** The log head the sender named; already checked by `isLogHeadAcceptable`. */
+  logHead: Bytes;
   /** The sender's claimed clock. Not authenticated to anyone but the sender's own say-so. */
   sentAt: number;
 }
@@ -180,14 +198,21 @@ export interface OpenedMessage extends Payload {
  * 1. Length, version and type; `room_id` equals `expected.roomId`; `epoch`
  *    equals `expected.epoch` (and the room key is for that room and epoch).
  * 2. `sig` verifies under `sender` with the §2 context prefix.
- * 3. `sender` is in `expected.allowedSenders`.
+ * 3. `sender` is in `expected.allowedSenders`, and `expected.isLogHeadAcceptable`
+ *    accepts the log head the sender named.
  * 4. AES-GCM decryption under the sender's message key, header as AAD.
  * 5. `expected.isSeen(msgId)` is false. The caller records the ID after success.
  * 6. The payload parses and its padding is zero and minimal.
  */
 export async function openMessage(envelope: Uint8Array, expected: OpenExpectations): Promise<OpenedMessage> {
-  if (!expected || typeof expected.isSeen !== "function" || expected.allowedSenders == null || !expected.roomKey) {
-    throw new TypeError("openMessage needs roomId, epoch, roomKey, allowedSenders and isSeen");
+  if (
+    !expected ||
+    typeof expected.isSeen !== "function" ||
+    typeof expected.isLogHeadAcceptable !== "function" ||
+    expected.allowedSenders == null ||
+    !expected.roomKey
+  ) {
+    throw new TypeError("openMessage needs roomId, epoch, roomKey, allowedSenders, isLogHeadAcceptable and isSeen");
   }
   expectBytes(expected.roomId, ROOM_ID_BYTES, "expected.roomId");
   if (!Number.isInteger(expected.epoch) || expected.epoch < 1) throw new TypeError("expected.epoch must be a positive integer");
@@ -209,6 +234,9 @@ export async function openMessage(envelope: Uint8Array, expected: OpenExpectatio
   let allowed = false;
   for (const pub of expected.allowedSenders) if (equal(pub, header.sender)) allowed = true;
   if (!allowed) throw new CryptoError("sender_not_allowed", "sender was not a member when the epoch began");
+  if ((await expected.isLogHeadAcceptable(copy(header.logHead))) !== true) {
+    throw new CryptoError("wrong_log_head", "the sender was on a log this client does not accept for this message");
+  }
 
   // 4. Decrypt with the header as associated data.
   const key = await deriveMessageKey(roomKey, header.sender);
@@ -232,5 +260,13 @@ export async function openMessage(envelope: Uint8Array, expected: OpenExpectatio
 
   // 6. Payload and padding.
   const parsed = decodePayload(payload);
-  return { ...parsed, msgId: id, roomId: header.roomId, epoch: header.epoch, sender: header.sender, sentAt: header.sentAt };
+  return {
+    ...parsed,
+    msgId: id,
+    roomId: header.roomId,
+    epoch: header.epoch,
+    sender: header.sender,
+    logHead: header.logHead,
+    sentAt: header.sentAt,
+  };
 }
