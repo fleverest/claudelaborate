@@ -43,6 +43,10 @@ export interface RoomRecord {
    */
   status: "creating" | "pending" | "member" | "removed";
   lastOpenedAt: number;
+  /** `b64u` hash of the room's GENESIS entry: from the link that brought the user here, or learned on creating the room. */
+  genesis?: string | null;
+  /** True if the user first joined without a genesis hash, so nothing tied the room they were shown to the link they followed. */
+  joinedUnpinned?: boolean;
 }
 
 export const MAX_NICKNAME = 64;

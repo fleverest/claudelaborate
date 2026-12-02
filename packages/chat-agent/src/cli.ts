@@ -12,14 +12,14 @@
  *   listen                       print messages as they arrive (Ctrl-C to stop)
  *
  * Options: --home DIR (default $CLAUDELABORATE_HOME or ~/.claudelaborate),
- * --key FILE (default <home>/identity.json), --server URL, --room ID,
+ * --key FILE (default <home>/identity.json), --server URL, --room ID (or ID.GENESIS, as create-room prints),
  * --passphrase-env NAME (read the key file passphrase from this env var;
  * CLAUDELABORATE_PASSPHRASE is used if set), --admin, --share-history,
  * --expect-id ID, --history, --json.
  */
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { newRoomId } from "chat-client";
+import { formatRoomRef, newRoomId, parseRoomRef } from "chat-client";
 import { fingerprint, fromB64u } from "chat-crypto";
 import { Agent, defaultHome } from "./agent.js";
 import { createKeyFile, loadKeyFile, readPublicParts } from "./keyfile.js";
@@ -35,6 +35,9 @@ commands:
   leave --server URL --room ID               leave the room; the next sender rotates the key
   send <text> --server URL --room ID
   listen --server URL --room ID [--history] [--json]
+
+ROOM is what create-room prints: <room id>.<genesis hash>. A bare room id also works,
+but then a first join trusts the server about which room that is.
 
 common options: --home DIR, --key FILE, --passphrase-env NAME`;
 
@@ -98,7 +101,8 @@ export async function main(argv: string[], out: (line: string) => void = console
       const roomId = values.room ?? newRoomId();
       const agent = await openAgent(roomId);
       await agent.create();
-      out(`room: ${roomId}`);
+      // The reference pins the room's first entry, so whoever joins with it cannot be shown a different room.
+      out(`room: ${formatRoomRef(parseRoomRef(roomId).roomId, agent.session.genesisHash)}`);
       await agent.close();
       return 0;
     }

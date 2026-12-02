@@ -34,9 +34,12 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     room: record.room,
     serverUrl: ctx.serverUrl,
     create: record.status === "creating",
+    genesis: record.genesis ?? null,
   });
   const names = ctx.names;
-  const link = roomLink(ctx.serverUrl, record.room);
+  // The link gains the room's genesis hash as soon as the log is verified (straight away for a room joined by link).
+  const currentLink = (): string => roomLink(ctx.serverUrl, record.room, controller.genesis);
+  const linkText = h("span", { class: "mono break" }, currentLink());
 
   // ---- static skeleton
   const heading = h("h1", { tabindex: -1, dir: "auto" }, record.label || "Room");
@@ -81,7 +84,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     "details",
     { class: "panel" },
     h("summary", null, "Room link and local name"),
-    h("p", null, "Room link: ", h("span", { class: "mono break" }, link)),
+    h("p", null, "Room link: ", linkText),
     h(
       "p",
       { class: "row" },
@@ -91,7 +94,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
           type: "button",
           on: {
             click: async () => {
-              linkResult.textContent = (await copyText(link)) ? "Link copied." : "Copy failed; select the link above.";
+              linkResult.textContent = (await copyText(currentLink())) ? "Link copied." : "Copy failed; select the link above.";
             },
           },
         },
@@ -99,7 +102,14 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
       ),
       linkResult,
     ),
-    h("p", { class: "hint" }, "The link holds only this server's address and the room ID, never a key. Anyone with it can ask to join; only an admin can add them."),
+    h("p", { class: "hint" }, "The link holds this server's address, the room ID and a fingerprint of the room's first entry, never a key. The fingerprint lets the person who opens it check that the server shows them this room and not another. Anyone with the link can ask to join; only an admin can add them."),
+    record.joinedUnpinned
+      ? h(
+          "p",
+          { class: "warn" },
+          "You joined this room from a link without that fingerprint, so this app could not check that the server showed you the room your contact meant. Compare the member list with them over another channel.",
+        )
+      : null,
     h(
       "form",
       {
@@ -475,7 +485,10 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     );
   }
 
-  const unsubscribe = controller.onChange(schedule);
+  const unsubscribe = controller.onChange(() => {
+    linkText.textContent = currentLink();
+    schedule();
+  });
   const onVisible = () => {
     if (document.visibilityState === "visible" && (controller.phase === "waiting" || controller.phase === "offline")) void controller.retry();
   };

@@ -7,6 +7,8 @@
 export {
   RoomSession,
   newRoomId,
+  parseRoomRef,
+  formatRoomRef,
   roomSocketUrl,
   type SessionOptions,
   type SessionState,

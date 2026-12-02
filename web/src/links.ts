@@ -1,19 +1,24 @@
 /**
  * Room links and in-app routes.
  *
- * A room link is `<origin>/#/r/<room_id>`: the origin is the server (the app
- * talks only to the origin it was loaded from), the fragment names the room.
+ * A room link is `<origin>/#/r/<room_id>.<genesis_hash>`: the origin is the
+ * server (the app talks only to the origin it was loaded from), the fragment
+ * names the room and the hash of its first log entry. The hash lets a first
+ * join check that the server is showing the room the link's sender meant, and
+ * not one the server made up under the same ID. A link without the hash still
+ * works, with a warning.
  * The fragment is never sent in an HTTP request, so the link cannot collide
  * with the Worker's `/room/:id/*` routes, the page request is always `GET /`
  * (a static asset), and the room ID stays out of request logs for the page
  * itself (the WebSocket URL still contains it, by protocol design). A link
  * never contains a key.
  */
+import { formatRoomRef, parseRoomRef } from "chat-client";
 import { b64u, fromB64u } from "chat-crypto";
 
 export type Route =
   | { view: "home" }
-  | { view: "room"; room: string }
+  | { view: "room"; room: string; genesis: string | null }
   | { view: "settings" }
   | { view: "about" }
   | { view: "invalid"; reason: string };
@@ -29,12 +34,12 @@ export function isRoomId(text: string): boolean {
   }
 }
 
-export function roomHash(room: string): string {
-  return `#/r/${room}`;
+export function roomHash(room: string, genesis: string | null = null): string {
+  return `#/r/${formatRoomRef(room, genesis)}`;
 }
 
-export function roomLink(origin: string, room: string): string {
-  return `${new URL(origin).origin}/${roomHash(room)}`;
+export function roomLink(origin: string, room: string, genesis: string | null = null): string {
+  return `${new URL(origin).origin}/${roomHash(room, genesis)}`;
 }
 
 /** Parses `location.hash`. Anything unrecognised is `invalid`, never interpreted. */
@@ -45,23 +50,33 @@ export function parseHash(hash: string): Route {
   if (h === "/about") return { view: "about" };
   const match = /^\/r\/([^/?#]*)$/.exec(h);
   if (match) {
-    return isRoomId(match[1]) ? { view: "room", room: match[1] } : { view: "invalid", reason: "That link does not contain a valid room ID." };
+    try {
+      const ref = parseRoomRef(match[1]);
+      return { view: "room", room: ref.roomId, genesis: ref.genesisHash };
+    } catch {
+      return { view: "invalid", reason: "That link does not contain a valid room ID." };
+    }
   }
   return { view: "invalid", reason: "This address is not a page of this app." };
 }
 
 /**
  * Accepts what a user pastes to join: a full room link for this origin, a bare
- * fragment, or a bare room ID. Returns the room ID, or an error message. A
+ * fragment, or a bare room reference. Returns the room ID, or an error message. A
  * link for another origin is refused: this app connects only to its own
  * origin (its Content-Security-Policy allows nothing else).
  */
-export function parseJoinInput(input: string, origin: string): { room: string } | { error: string } {
+export function parseJoinInput(input: string, origin: string): { room: string; genesis: string | null } | { error: string } {
   const text = input.trim();
-  if (isRoomId(text)) return { room: text };
+  try {
+    const ref = parseRoomRef(text);
+    return { room: ref.roomId, genesis: ref.genesisHash };
+  } catch {
+    // Not a bare reference; try it as a link.
+  }
   if (text.startsWith("#")) {
     const route = parseHash(text);
-    return route.view === "room" ? { room: route.room } : { error: "That is not a room link." };
+    return route.view === "room" ? { room: route.room, genesis: route.genesis } : { error: "That is not a room link." };
   }
   let url: URL;
   try {
@@ -73,5 +88,5 @@ export function parseJoinInput(input: string, origin: string): { room: string } 
     return { error: `That link is for another server (${url.origin}). This app only connects to ${new URL(origin).origin}.` };
   }
   const route = parseHash(url.hash);
-  return route.view === "room" ? { room: route.room } : { error: "That link does not name a room." };
+  return route.view === "room" ? { room: route.room, genesis: route.genesis } : { error: "That link does not name a room." };
 }

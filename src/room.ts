@@ -488,7 +488,16 @@ export class Room extends DurableObject<Env> {
       return bad("the room would be left without an admin");
     }
     if (rotates) {
-      if (entry.epoch !== currentEpoch + 1 || equal(entry.keyCommit, currentCommit)) {
+      // The commitment must be new: non-zero and unlike every earlier one.
+      // Clients enforce the same rule, and the server must never accept an
+      // entry they would reject, or one member could wreck the log for all.
+      const reused =
+        equal(entry.keyCommit, ZERO32) ||
+        this.sql
+          .exec<{ entry: ArrayBuffer }>("SELECT entry FROM log")
+          .toArray()
+          .some((row) => equal(new Uint8Array(row.entry).subarray(99, 131), entry.keyCommit));
+      if (entry.epoch !== currentEpoch + 1 || reused) {
         return bad("a rotating entry must advance the epoch by one and carry a new key_commit");
       }
     } else if (entry.epoch !== currentEpoch || !equal(entry.keyCommit, currentCommit)) {

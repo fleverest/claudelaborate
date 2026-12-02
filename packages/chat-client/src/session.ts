@@ -194,6 +194,14 @@ export interface SessionOptions {
   pingIntervalMs?: number;
   /** Path of the room socket under `serverUrl`. Default `/room/{id}/ws` (the current server; SPEC §9 names `/v1/rooms/{id}/ws`). */
   roomPath?: (roomId: string) => string;
+  /**
+   * The hash of the room's GENESIS entry (32 bytes, or their `b64u`), as
+   * carried by a room link. With it, a log that does not start with exactly
+   * that entry is refused as `log_fork`, so the server cannot present a
+   * different room under this ID to a client joining for the first time. May
+   * also be given as part of `roomId` in the `<room>.<genesis>` form.
+   */
+  genesisHash?: Uint8Array | string;
 }
 
 export interface AddMemberOptions {
@@ -247,6 +255,30 @@ function decodeRoomId(roomId: Uint8Array | string): Bytes {
   const bytes = typeof roomId === "string" ? fromB64u(roomId) : new Uint8Array(roomId);
   if (bytes.length !== 16) throw new SessionError("bad_argument", "a room ID is 16 bytes");
   return bytes;
+}
+
+/**
+ * Splits a room reference, `<room id>` or `<room id>.<genesis hash>` (both
+ * canonical `b64u`), as found in room links and on the command line.
+ */
+export function parseRoomRef(text: string): { roomId: string; genesisHash: string | null } {
+  const [roomId, genesisHash, ...rest] = text.trim().split(".");
+  const canonical = (value: string | undefined, length: number): boolean => {
+    try {
+      return value !== undefined && fromB64u(value).length === length;
+    } catch {
+      return false;
+    }
+  };
+  if (rest.length > 0 || !canonical(roomId, 16) || (genesisHash !== undefined && !canonical(genesisHash, 32))) {
+    throw new SessionError("bad_argument", "not a room reference (<room id> or <room id>.<genesis hash>)");
+  }
+  return { roomId, genesisHash: genesisHash ?? null };
+}
+
+/** The inverse of `parseRoomRef`. */
+export function formatRoomRef(roomId: string, genesisHash?: string | null): string {
+  return genesisHash ? `${roomId}.${genesisHash}` : roomId;
 }
 
 /** A fresh random room ID, as canonical `b64u`. */
@@ -332,7 +364,29 @@ export class RoomSession {
     error: new Set(),
   };
 
+  /** The GENESIS hash this session was told to expect, if any. */
+  private readonly expectedGenesis: Bytes | null;
+  /** The hash of the verified GENESIS entry, once seen. */
+  private genesis: Bytes | null = null;
+
+  /** `b64u` hash of the room's verified GENESIS entry, for building room links; null before the log is verified. */
+  get genesisHash(): string | null {
+    return this.genesis ? b64u(this.genesis) : null;
+  }
+
   constructor(options: SessionOptions) {
+    let expected: Uint8Array | string | null = options.genesisHash ?? null;
+    if (typeof options.roomId === "string" && options.roomId.includes(".")) {
+      const ref = parseRoomRef(options.roomId);
+      if (expected !== null && (typeof expected === "string" ? expected : b64u(expected)) !== ref.genesisHash) {
+        throw new SessionError("bad_argument", "genesisHash disagrees with the room reference");
+      }
+      expected = ref.genesisHash;
+      options = { ...options, roomId: ref.roomId };
+    }
+    if (typeof expected === "string") expected = fromB64u(expected);
+    if (expected !== null && expected.length !== 32) throw new SessionError("bad_argument", "genesisHash must be 32 bytes");
+    this.expectedGenesis = expected ? new Uint8Array(expected) : null;
     this.roomId = decodeRoomId(options.roomId);
     this.roomIdText = b64u(this.roomId);
     this.identity = options.identity;
@@ -1126,6 +1180,7 @@ export class RoomSession {
     if (this.pinned && next.seq === this.pinned.seq && !equal(next.headHash, this.pinned.hash)) {
       throw new SessionError("log_fork", `entry ${next.seq} differs from the one verified earlier`);
     }
+
     const entry = parseEntry(bytes);
     await this.commitLog(next);
 
@@ -1147,6 +1202,13 @@ export class RoomSession {
   }
 
   private async commitLog(next: LogState): Promise<void> {
+    if (next.seq === 0) {
+      // The room reference names the GENESIS entry; any other start is a different room under the same ID.
+      if (this.expectedGenesis && !equal(next.headHash, this.expectedGenesis)) {
+        throw new SessionError("log_fork", "this is not the room the reference names: its first entry differs");
+      }
+      this.genesis = next.headHash;
+    }
     this.log = next;
     this.verifiedHashes.set(b64u(next.headHash), next.seq);
     if (!this.pinned || next.seq > this.pinned.seq) {

@@ -45,6 +45,8 @@ export interface ControllerOptions {
   serverUrl: string;
   /** Create the room (GENESIS) if its log is empty. Only when the user asked to create it (SPEC §7). */
   create: boolean;
+  /** The GENESIS hash the room must start with, when known (from the link or an earlier session). */
+  genesis?: string | null;
   socketFactory?: SocketFactory;
   /** Interval between membership checks while waiting to be added. */
   pollMs?: number;
@@ -60,6 +62,8 @@ const WAITING_CODES = new Set(["not_member", "no_room"]);
 const NETWORK_CODES = new Set(["disconnected", "timeout", "closed"]);
 
 export class RoomController {
+  /** `b64u` hash of the room's GENESIS entry, once known; goes into the room link. */
+  genesis: string | null = null;
   readonly room: string;
   phase: RoomPhase = "starting";
   /** Why the server refused us while `waiting`: "not_member" or "no_room". */
@@ -83,6 +87,7 @@ export class RoomController {
 
   constructor(private readonly options: ControllerOptions) {
     this.room = options.room;
+    this.genesis = options.genesis ?? null;
   }
 
   // ------------------------------------------------------------- reading
@@ -194,6 +199,8 @@ export class RoomController {
       // Room keys stay non-extractable CryptoKeys; their bytes never reach JS
       // memory or storage. Cost: this client cannot share history (§6.4).
       keepRawKeys: false,
+      // A log that does not start with this entry is refused: the server cannot swap in another room.
+      genesisHash: this.genesis ?? undefined,
       socketFactory: this.options.socketFactory,
       ...this.options.sessionOptions,
     });
@@ -204,7 +211,17 @@ export class RoomController {
       else await session.connect();
       if (this.stopped || this.session !== session) return;
       const record = await app.getRoom(this.room);
-      if (record && record.status !== "member") await app.updateRoom(this.room, { status: "member" });
+      if (record && record.status !== "member") {
+        await app.updateRoom(this.room, {
+          status: "member",
+          // Joining (not creating) with no hash to check against is worth telling the user about.
+          joinedUnpinned: !this.options.create && !this.genesis,
+        });
+      }
+      if (!this.genesis && session.genesisHash) {
+        this.genesis = session.genesisHash;
+        await app.updateRoom(this.room, { genesis: this.genesis });
+      }
       if (this.wasWaiting) this.justJoined = true;
       this.waitingReason = null;
       this.setPhase(session.state === "ready" ? "ready" : (session.state as RoomPhase));

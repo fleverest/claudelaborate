@@ -12,7 +12,7 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type ChatMessage, RoomSession, type SessionError, type SessionState, type SocketFactory } from "chat-client";
+import { type ChatMessage, parseRoomRef, RoomSession, type SessionError, type SessionState, type SocketFactory } from "chat-client";
 import { fingerprint, fromB64u } from "chat-crypto";
 import { FileStore } from "./filestore.js";
 import { type LoadedIdentity, loadKeyFile } from "./keyfile.js";
@@ -61,7 +61,8 @@ export class Agent {
     options: AgentOptions,
     stateDir: string,
   ) {
-    this.store = new FileStore(stateDir, options.roomId, me.stateKey);
+    // `roomId` may be `<room>.<genesis>`; the session checks the genesis hash, the state file is named by the room alone.
+    this.store = new FileStore(stateDir, parseRoomRef(options.roomId).roomId, me.stateKey);
     this.session = new RoomSession({
       serverUrl: options.serverUrl,
       roomId: options.roomId,

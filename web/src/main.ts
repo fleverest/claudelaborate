@@ -115,10 +115,30 @@ async function render(ctx: AppContext): Promise<void> {
     let record = await ctx.app.getRoom(route.room);
     if (!record) {
       // Opened from a link: remember the room and wait to be added.
-      record = { room: route.room, label: "", addedAt: Date.now(), status: "pending", lastOpenedAt: Date.now() };
+      record = { room: route.room, label: "", addedAt: Date.now(), status: "pending", lastOpenedAt: Date.now(), genesis: route.genesis };
       await ctx.app.putRoom(record);
+    } else if (route.genesis && !record.genesis && record.status === "pending") {
+      record = (await ctx.app.updateRoom(route.room, { genesis: route.genesis })) ?? record;
     }
     if (seq !== renderSeq) return;
+    if (route.genesis && record.genesis && route.genesis !== record.genesis) {
+      // Same room ID, different first entry: not the room this device knows.
+      replace(
+        main,
+        h(
+          "section",
+          null,
+          h("h1", { tabindex: -1 }, "This link does not match your room"),
+          h(
+            "p",
+            { class: "warn", role: "alert" },
+            "This link uses the ID of a room you already have, but names a different starting point for it. It was not opened. Ask whoever sent it where it came from.",
+          ),
+          h("p", null, h("a", { href: roomHash(record.room, record.genesis ?? null) }, "Open the room you already have")),
+        ),
+      );
+      return;
+    }
     current = roomView(ctx, record);
     replace(main, current.element);
   } else if (route.view === "settings") {
@@ -331,7 +351,7 @@ async function home(ctx: AppContext): Promise<HTMLElement> {
             replace(joinMsg, h("p", { class: "error", role: "alert" }, parsed.error));
             return;
           }
-          ctx.navigate(roomHash(parsed.room));
+          ctx.navigate(roomHash(parsed.room, parsed.genesis));
         },
       },
     },
@@ -351,7 +371,7 @@ async function home(ctx: AppContext): Promise<HTMLElement> {
             h(
               "li",
               null,
-              h("a", { href: roomHash(r.room), dir: "auto" }, r.label || `Room ${r.room.slice(0, 8)}…`),
+              h("a", { href: roomHash(r.room, r.genesis ?? null), dir: "auto" }, r.label || `Room ${r.room.slice(0, 8)}…`),
               " ",
               h("span", { class: "tag" }, r.status === "pending" ? "waiting to be added" : r.status === "creating" ? "being created" : r.status === "removed" ? "removed" : "member"),
               h("span", { class: "small" }, ` opened ${formatTime(r.lastOpenedAt)}`),

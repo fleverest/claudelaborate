@@ -210,7 +210,7 @@ Each room has an append-only log. The log is the only source of truth for who is
 | `0x05` | `REKEY` | any member | zeros, `0` | yes | Rotates the key and clears rekey-pending. |
 | `0x06` | `SET_ROLE` | admin | existing member, `1` or `2` | no | Changes `subject`'s role. |
 
-- A rotating entry has `epoch` = previous epoch + 1 and a new `key_commit`. A non-rotating entry repeats the previous `epoch` and `key_commit`.
+- A rotating entry has `epoch` = previous epoch + 1 and a new `key_commit`: not all zero, and different from the `key_commit` of every earlier epoch. Clients and the server apply this rule identically; an entry the server accepted and clients rejected would make the room unusable. A non-rotating entry repeats the previous `epoch` and `key_commit`.
 - A rotating entry is uploaded with one wrap record for the new epoch for every member after the entry takes effect, the signer included.
 - An entry that would leave a non-empty room without an admin is invalid.
 - `room_id` is 16 random bytes chosen by the creator. In URLs it is written as canonical `b64u`, 22 characters; the server refuses any other spelling so that a room has exactly one name.
@@ -226,6 +226,8 @@ A client MUST verify every entry from `seq` 0 before acting on it, and MUST pers
 4. `subject`, `role`, `epoch` and `key_commit` obey §6.2.
 
 A client MUST refuse a log that does not extend the one it has already verified. A client that wraps a room key MUST take the recipient set from its own verified state.
+
+**Room references.** A room is named to a person as `<room_id>.<genesis_hash>`, both `b64u`, where `genesis_hash` is `H` of the 228-byte `GENESIS` entry. Room links and command-line arguments carry this form. A client that has a genesis hash MUST refuse, as a fork, a log whose first entry does not hash to it. Without one, a client joining for the first time has nothing to check the log against, and the server can present a room of its own making under the same ID, with members and a room key of the server's choosing; a client that joins from a bare room ID SHOULD warn its user.
 
 The log proves the room is internally consistent. It does not prove who the keys belong to. A user who is added to a room SHOULD be shown the key that added them, and recognises it by a nickname they assigned earlier or by comparing the identity string out of band.
 
@@ -438,8 +440,10 @@ Outside the room databases the server keeps two tables: key bundles by identity,
 - Store, and later replay as history, a message that a removed member wrote under an epoch key from before their removal. Clients accept it as a message from that member in that epoch; they cannot tell it was written afterwards.
 - Refuse service, and drop, delay or reorder messages. A dropped message is detectable only when a later message names it as `parent`.
 - Withhold recent log entries from a member, so that the member goes on believing an old epoch is current. The member's sends are rejected by an honest server; a dishonest one can accept them for a removed member to read. The member detects this on receiving any message from a newer epoch.
-- Show a new member a truncated log, or a new device a fork, where it has no earlier state to compare.
-- Withhold a member's key bundle, which stops others from wrapping keys for that member, or serve an old one to a client that has never seen the newer one. It cannot forge one.
+- Show a new member a truncated log, or a new device a fork, where it has no earlier state to compare. A room reference (§6.3) rules out a wholly fabricated room, but not a truncated or forked continuation of the real one.
+- Fork a member off at the head: hide a `REMOVE` from one member and acknowledge that member's own later entries itself. The forked member's next rotation then wraps the new key for the removed member, and goes on doing so until the member is shown the real log, which it then refuses as a fork. Nothing in a message says which log its sender was on, so other members cannot detect this from messages alone.
+- Keep a message that was sealed on the old epoch while a removal was in flight. An honest server rejects it and the client sends it again on the new epoch, but a dishonest one can hand the first copy to the removed member.
+- Withhold a member's key bundle, which stops others from wrapping keys for that member and therefore from rotating at all, including to remove someone, or serve an old one to a client that has never seen the newer one. It cannot forge one.
 - Delete anything it stores.
 
 **Outside the protocol's protection:**

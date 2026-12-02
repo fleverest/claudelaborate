@@ -459,6 +459,20 @@ describe("membership", () => {
         (fx, x) => fx.chain.build(OP.ADD, fx.people[0], { subject: x, role: 1, override: { keyCommit: fx.chain.keyCommit } }),
       ],
       [
+        "that rotates but reuses a commitment from an earlier epoch",
+        "bad_entry",
+        async (fx, x) => {
+          const genesis = (await query<{ entry: ArrayBuffer }>(fx.room, "SELECT entry FROM log WHERE seq = 0"))[0];
+          const old = new Uint8Array(genesis.entry).slice(99, 131);
+          return fx.chain.build(OP.ADD, fx.people[0], { subject: x, role: 1, override: { keyCommit: old } });
+        },
+      ],
+      [
+        "that rotates with an all-zero commitment",
+        "bad_entry",
+        (fx, x) => fx.chain.build(OP.ADD, fx.people[0], { subject: x, role: 1, override: { keyCommit: new Uint8Array(32) } }),
+      ],
+      [
         "that changes a role and the epoch",
         "bad_entry",
         (fx) => fx.chain.build(OP.SET_ROLE, fx.people[0], { subject: fx.people[1], role: 2, override: { epoch: fx.chain.epoch + 1 } }),

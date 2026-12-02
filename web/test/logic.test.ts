@@ -16,6 +16,7 @@ import {
 } from "../src/timeline.js";
 
 const ROOM = b64u(new Uint8Array(16).fill(9));
+const GENESIS = b64u(new Uint8Array(32).fill(7));
 const FAST = { iterations: 100_000 };
 
 describe("links", () => {
@@ -24,7 +25,12 @@ describe("links", () => {
     expect(link).toBe(`https://chat.example.com/#/r/${ROOM}`);
     const url = new URL(link);
     expect(url.pathname).toBe("/"); // never under /room/
-    expect(parseHash(url.hash)).toEqual({ view: "room", room: ROOM });
+    expect(parseHash(url.hash)).toEqual({ view: "room", room: ROOM, genesis: null });
+    const pinned = new URL(roomLink("https://chat.example.com", ROOM, GENESIS));
+    expect(pinned.hash).toBe(`#/r/${ROOM}.${GENESIS}`);
+    expect(parseHash(pinned.hash)).toEqual({ view: "room", room: ROOM, genesis: GENESIS });
+    expect(parseHash(`#/r/${ROOM}.short`).view).toBe("invalid");
+    expect(parseHash(`#/r/${ROOM}.${GENESIS}.x`).view).toBe("invalid");
   });
 
   it("accepts only canonical 16-byte room IDs", () => {
@@ -48,9 +54,11 @@ describe("links", () => {
 
   it("parses what users paste to join", () => {
     const origin = "https://chat.example.com";
-    expect(parseJoinInput(` ${roomLink(origin, ROOM)} `, origin)).toEqual({ room: ROOM });
-    expect(parseJoinInput(ROOM, origin)).toEqual({ room: ROOM });
-    expect(parseJoinInput(`#/r/${ROOM}`, origin)).toEqual({ room: ROOM });
+    expect(parseJoinInput(` ${roomLink(origin, ROOM)} `, origin)).toEqual({ room: ROOM, genesis: null });
+    expect(parseJoinInput(ROOM, origin)).toEqual({ room: ROOM, genesis: null });
+    expect(parseJoinInput(`#/r/${ROOM}`, origin)).toEqual({ room: ROOM, genesis: null });
+    expect(parseJoinInput(roomLink(origin, ROOM, GENESIS), origin)).toEqual({ room: ROOM, genesis: GENESIS });
+    expect(parseJoinInput(`${ROOM}.${GENESIS}`, origin)).toEqual({ room: ROOM, genesis: GENESIS });
     expect(parseJoinInput(roomLink("https://evil.example", ROOM), origin)).toHaveProperty("error");
     expect(parseJoinInput("hello", origin)).toHaveProperty("error");
     expect(parseJoinInput(`${origin}/room/${ROOM}/ws`, origin)).toHaveProperty("error");
