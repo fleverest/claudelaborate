@@ -1,0 +1,165 @@
+#!/usr/bin/env node
+/**
+ * claudelaborate-agent: a small CLI around the agent SDK.
+ *
+ *   init                         create an identity (key file)
+ *   bundle                       print what a room admin needs to add this agent
+ *   create-room                  create a new room with this identity as admin
+ *   add <bundle>                 add a member to a room (admin only)
+ *   send <text>                  send one message
+ *   listen                       print messages as they arrive (Ctrl-C to stop)
+ *
+ * Options: --home DIR (default $CLAUDELABORATE_HOME or ~/.claudelaborate),
+ * --key FILE (default <home>/identity.json), --server URL, --room ID,
+ * --passphrase-env NAME (read the key file passphrase from this env var;
+ * CLAUDELABORATE_PASSPHRASE is used if set), --admin, --share-history,
+ * --expect-id ID, --history, --json.
+ */
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { newRoomId } from "chat-client";
+import { fingerprint, fromB64u } from "chat-crypto";
+import { Agent, defaultHome } from "./agent.js";
+import { createKeyFile, loadKeyFile, readPublicParts } from "./keyfile.js";
+
+const USAGE = `usage: claudelaborate-agent <command> [options]
+
+commands:
+  init [--passphrase-env NAME] [--force]     create an identity in the key file
+  bundle                                     print id, fingerprint and key bundle to hand to a room admin
+  create-room --server URL [--room ID]       create a room; prints its ID
+  add <bundle> --server URL --room ID [--admin] [--share-history] [--expect-id ID]
+  send <text> --server URL --room ID
+  listen --server URL --room ID [--history] [--json]
+
+common options: --home DIR, --key FILE, --passphrase-env NAME`;
+
+export async function main(argv: string[], out: (line: string) => void = console.log): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      home: { type: "string" },
+      key: { type: "string" },
+      server: { type: "string" },
+      room: { type: "string" },
+      "passphrase-env": { type: "string" },
+      force: { type: "boolean" },
+      admin: { type: "boolean" },
+      "share-history": { type: "boolean" },
+      "expect-id": { type: "string" },
+      history: { type: "boolean" },
+      json: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
+  const [command, ...rest] = positionals;
+  if (!command || values.help) {
+    out(USAGE);
+    return command ? 0 : 2;
+  }
+  const home = values.home ?? defaultHome();
+  const keyFile = values.key ?? join(home, "identity.json");
+  const passphraseEnv = values["passphrase-env"] ?? "CLAUDELABORATE_PASSPHRASE";
+  const passphrase = process.env[passphraseEnv] || undefined;
+  if (values["passphrase-env"] && passphrase === undefined) throw new Error(`${passphraseEnv} is not set`);
+
+  const need = (name: "server" | "room"): string => {
+    const value = values[name];
+    if (!value) throw new Error(`--${name} is required`);
+    return value;
+  };
+  const openAgent = async (roomId: string, deliverHistory = false) =>
+    Agent.open({ home, serverUrl: need("server"), roomId, deliverHistory, identity: await loadKeyFile(keyFile, { passphrase }) });
+
+  switch (command) {
+    case "init": {
+      const me = await createKeyFile(keyFile, { passphrase, overwrite: values.force });
+      out(`created ${keyFile}${passphrase ? " (passphrase-protected)" : " (mode 0600, no passphrase)"}`);
+      out(`id:          ${me.id}`);
+      out(`fingerprint: ${me.fingerprint}`);
+      out(`bundle:      ${me.bundleText}`);
+      return 0;
+    }
+    case "bundle":
+    case "whoami": {
+      const pub = await readPublicParts(keyFile);
+      out(`id:          ${pub.id}`);
+      out(`fingerprint: ${pub.fingerprint}`);
+      out(`bundle:      ${Buffer.from(pub.bundle).toString("base64url")}`);
+      out("Hand the bundle to a room admin. They should confirm the id (or fingerprint) with you over another channel.");
+      return 0;
+    }
+    case "create-room": {
+      const roomId = values.room ?? newRoomId();
+      const agent = await openAgent(roomId);
+      await agent.create();
+      out(`room: ${roomId}`);
+      await agent.close();
+      return 0;
+    }
+    case "add": {
+      const bundle = rest[0];
+      if (!bundle) throw new Error("add needs the member's bundle");
+      const agent = await openAgent(need("room"));
+      await agent.connect();
+      const result = await agent.addMember(bundle, {
+        admin: values.admin,
+        shareHistory: values["share-history"],
+        expectedId: values["expect-id"],
+      });
+      const print = await fingerprint(fromB64u(result.member));
+      out(`added ${result.member} (${print}) as ${values.admin ? "admin" : "member"} at log seq ${result.seq}, epoch ${result.epoch}`);
+      await agent.close();
+      return 0;
+    }
+    case "send": {
+      const text = rest.join(" ");
+      if (!text) throw new Error("send needs text");
+      const agent = await openAgent(need("room"));
+      await agent.connect();
+      const sent = await agent.send(text);
+      out(`sent ${sent.id}`);
+      await agent.close();
+      return 0;
+    }
+    case "listen": {
+      const agent = await openAgent(need("room"), values.history);
+      agent.onMessage((msg) => {
+        if (values.json) {
+          out(JSON.stringify({ id: msg.id, sender: msg.sender, fingerprint: msg.senderFingerprint, kind: msg.kind, text: msg.text, sentAt: msg.sentAt, parentMissing: msg.parentMissing }));
+        } else {
+          const body = msg.supported ? msg.text : `[unsupported message kind ${msg.kind}]`;
+          out(`${new Date(msg.serverTime).toISOString()} ${msg.senderFingerprint}${msg.parentMissing ? " (earlier messages may be missing)" : ""}: ${body}`);
+        }
+      });
+      agent.session.on("rejected", (r) => console.error(`rejected message ${r.seq ?? "?"}: ${r.code} ${r.reason}`));
+      agent.onError((error) => console.error(`error: ${error.message}`));
+      await agent.connect();
+      console.error(`listening as ${agent.fingerprint} in ${need("room")} (Ctrl-C to stop)`);
+      await new Promise<void>((resolve) => {
+        process.once("SIGINT", resolve);
+        process.once("SIGTERM", resolve);
+        agent.session.on("state", (state) => {
+          if (state === "failed" || state === "removed" || state === "closed") resolve();
+        });
+      });
+      await agent.close();
+      return agent.session.error ? 1 : 0;
+    }
+    default:
+      out(USAGE);
+      return 2;
+  }
+}
+
+const invokedDirectly = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href;
+if (invokedDirectly || process.argv[1]?.endsWith("claudelaborate-agent")) {
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (error: unknown) => {
+      console.error(`error: ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(1);
+    },
+  );
+}

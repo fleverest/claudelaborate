@@ -1,0 +1,11 @@
+{
+  // Integration tests run in the Workers pool against the real Room Durable
+  // Object (../../vitest.client.config.ts): Workers typings plus the pool's.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022"],
+    "types": ["../../worker-configuration.d.ts", "@cloudflare/vitest-pool-workers/types"],
+    "noUnusedLocals": false
+  },
+  "include": ["test/integration", "../../worker-configuration.d.ts"]
+}

@@ -1,0 +1,6 @@
+{
+  // Compiles the examples to dist-examples/ (run `npm run build -w chat-agent` first).
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noEmit": false, "rootDir": "examples", "outDir": "dist-examples" },
+  "include": ["examples"]
+}

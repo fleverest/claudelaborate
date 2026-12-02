@@ -1,0 +1,10 @@
+{
+  // Node-side tests (portability checks) and the package's vitest config.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM"],
+    "types": ["node"],
+    "noUnusedLocals": false
+  },
+  "include": ["test/node", "vitest.config.ts"]
+}

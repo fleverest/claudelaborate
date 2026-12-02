@@ -1,0 +1,25 @@
+{
+  "name": "chat-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Session layer for the claudelaborate protocol (SPEC.md): one room over one WebSocket. Runs unchanged in browsers and Node 22+.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "src"],
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "chat-crypto": "0.1.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.workers.json && tsc -p tsconfig.test.json && tsc -p tsconfig.integration.json",
+    "test": "vitest run"
+  }
+}

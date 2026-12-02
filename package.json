@@ -12,7 +12,14 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:crypto": "npm test -w chat-crypto",
-    "typecheck:crypto": "npm run typecheck -w chat-crypto"
+    "typecheck:crypto": "npm run typecheck -w chat-crypto",
+    "build:packages": "npm run build -w chat-crypto && npm run build -w chat-client && npm run build -w chat-agent",
+    "test:client": "npm run build -w chat-crypto && vitest run -c vitest.client.config.ts && npm test -w chat-client",
+    "typecheck:client": "npm run build -w chat-crypto && npm run typecheck -w chat-client",
+    "test:agent": "npm run build -w chat-crypto && npm run build -w chat-client && npm test -w chat-agent",
+    "typecheck:agent": "npm run build -w chat-crypto && npm run build -w chat-client && npm run typecheck -w chat-agent",
+    "test:all": "npm test && npm run test:crypto && npm run test:client && npm run test:agent",
+    "typecheck:all": "npm run typecheck && npm run typecheck:crypto && npm run typecheck:client && npm run typecheck:agent"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.23.0",
