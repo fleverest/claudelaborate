@@ -8,5 +8,19 @@
     "bindings": [{ "name": "ROOM", "class_name": "Room" }]
   },
   // SQLite-backed Durable Objects are the only kind available on the Workers Free plan.
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  // The web client (web/, built by `npm run build:web`) as static assets.
+  // Requests under /room/* always go to the Worker first (health and the
+  // WebSocket), even if an asset of that name existed. Everything else is
+  // served from the assets when a file matches, and otherwise falls through
+  // to the Worker, which answers 404. Room links put the room in the URL
+  // fragment (/#/r/<id>), so a link is a request for "/" and never reaches
+  // the /room/* routes. No SPA fallback: an unknown path is a 404, not the app.
+  // Headers (CSP and friends) come from web/public/_headers.
+  "assets": {
+    "directory": "./web/dist",
+    "run_worker_first": ["/room/*"],
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none"
+  }
 }

@@ -3,11 +3,12 @@
   "private": true,
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "web"
   ],
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "npm run build:web && wrangler dev",
+    "deploy": "npm run build:web && wrangler deploy",
     "types": "wrangler types",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -18,8 +19,12 @@
     "typecheck:client": "npm run build -w chat-crypto && npm run typecheck -w chat-client",
     "test:agent": "npm run build -w chat-crypto && npm run build -w chat-client && npm test -w chat-agent",
     "typecheck:agent": "npm run build -w chat-crypto && npm run build -w chat-client && npm run typecheck -w chat-agent",
-    "test:all": "npm test && npm run test:crypto && npm run test:client && npm run test:agent",
-    "typecheck:all": "npm run typecheck && npm run typecheck:crypto && npm run typecheck:client && npm run typecheck:agent"
+    "test:all": "npm test && npm run test:crypto && npm run test:client && npm run test:agent && npm run test:web",
+    "typecheck:all": "npm run typecheck && npm run typecheck:crypto && npm run typecheck:client && npm run typecheck:agent && npm run typecheck:web",
+    "build:web": "npm run build -w chat-crypto && npm run build -w chat-client && npm run build -w web",
+    "build": "npm run build:web",
+    "test:web": "npm run build -w chat-crypto && npm run build -w chat-client && npm test -w web",
+    "typecheck:web": "npm run build -w chat-crypto && npm run build -w chat-client && npm run typecheck -w web"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.23.0",
