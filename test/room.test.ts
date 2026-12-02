@@ -106,6 +106,15 @@ describe("handshake", () => {
     expect(b64(new Uint8Array(row.value))).toBe(alice.id);
   });
 
+  it("does not let a key that only meant to join claim an empty room", async () => {
+    const room = newRoom();
+    const [alice, bob] = [await newIdentity(), await newIdentity()];
+    expect((await login(room, bob, false)).reply).toEqual(CLOSED(4404));
+    expect(await count(room, "meta WHERE key = 'creator'")).toBe(0);
+    expect((await login(room, alice)).reply.t).toBe("ready"); // the real creator is not locked out
+    expect((await login(room, bob, false)).reply).toEqual(CLOSED(4403));
+  });
+
   it("refuses every other key until the creator has written GENESIS, and after", async () => {
     const room = newRoom();
     const [alice, bob] = [await newIdentity(), await newIdentity()];
@@ -624,6 +633,8 @@ describe("messages", () => {
     expect(page.msgs.map((msg) => msg.seq)).toEqual([1, 2]);
     expect(page.synced.more).toBe(true);
     expect((await late.sync({ msg_after: 5, log_after: 1 })).msgs).toEqual([]);
+    const logOnly = await late.sync({ msg_after: 0, limit: 0 });
+    expect([logOnly.logs.length, logOnly.msgs.length, logOnly.synced.more]).toEqual([2, 0, true]);
   });
 
   describe("rejects", () => {
@@ -704,7 +715,7 @@ describe("messages", () => {
   it("answers malformed frames from a member with bad_frame and keeps the socket", async () => {
     const fx = await roomWith(1);
     const client = fx.clients[0];
-    for (const raw of ["hello", "[]", '{"t":"nope"}', "{}", '{"t":"send","env":"AAAA"}', '{"t":"sync","msg_after":-1}', '{"t":"sync","limit":0}', '{"t":"sync","log_after":1.5}']) {
+    for (const raw of ["hello", "[]", '{"t":"nope"}', "{}", '{"t":"send","env":"AAAA"}', '{"t":"sync","msg_after":-1}', '{"t":"sync","log_after":1.5}']) {
       client.post(raw);
       expect(await client.next()).toMatchObject({ t: "error", code: "bad_frame" });
     }

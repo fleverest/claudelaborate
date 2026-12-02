@@ -29,7 +29,7 @@ const SYNC_MAX_LIMIT = 1000;
 export const AUTH_TIMEOUT_MS = 10_000;
 
 /** WebSocket close codes, SPEC.md §8.3. */
-export const Close = { AUTH_FAILED: 4401, NOT_MEMBER: 4403, AUTH_TIMEOUT: 4408 } as const;
+export const Close = { AUTH_FAILED: 4401, NOT_MEMBER: 4403, NO_ROOM: 4404, AUTH_TIMEOUT: 4408 } as const;
 
 /**
  * Everything the server remembers about one socket. It lives in the socket's
@@ -217,8 +217,12 @@ export class Room extends DurableObject<Env> {
       return this.close(ws, Close.AUTH_FAILED, "authentication failed");
     }
 
-    // The first key to authenticate to a room with no log becomes its creator.
-    if (this.logHead() === null && this.meta("creator") === null) this.setMeta("creator", pub.buffer);
+    // The first key to authenticate to a room with no log, saying it means to
+    // create it, becomes its creator. A key that only meant to join must not
+    // claim the room by accident and lock the real creator out.
+    const unclaimed = this.logHead() === null && this.meta("creator") === null;
+    if (unclaimed && frame.create !== true) return this.close(ws, Close.NO_ROOM, "no such room");
+    if (unclaimed) this.setMeta("creator", pub.buffer);
     if (!this.isAuthorized(pub)) return this.close(ws, Close.NOT_MEMBER, "not a member");
 
     ws.serializeAttachment({
@@ -303,8 +307,8 @@ export class Room extends DurableObject<Env> {
       return this.error(ws, "bad_frame", "log_after must be a non-negative integer or absent");
     }
     if (!isCount(after)) return this.error(ws, "bad_frame", "msg_after must be a non-negative integer");
-    if (!isCount(requested) || requested === 0) return this.error(ws, "bad_frame", "limit must be a positive integer");
-    const limit = Math.min(requested, SYNC_MAX_LIMIT);
+    if (!isCount(requested)) return this.error(ws, "bad_frame", "limit must be a non-negative integer");
+    const limit = Math.min(requested, SYNC_MAX_LIMIT); // 0: the log only
 
     const entries = this.sql
       .exec<{ seq: number; entry: ArrayBuffer }>("SELECT seq, entry FROM log WHERE seq > ? ORDER BY seq", logAfter)

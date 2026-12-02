@@ -20,9 +20,16 @@ describe("creating and joining", () => {
 
   it("refuses to join a room with no log", async () => {
     const alice = await person("alice");
-    const a = client(alice, newRoomId());
+    const roomId = newRoomId();
+    const a = client(alice, roomId);
     await expect(a.session.connect()).rejects.toMatchObject({ code: "no_room" });
-    expect(a.session.state).toBe("closed");
+    expect(a.session.state).toBe("failed");
+
+    // The failed join claimed nothing: someone else can still create the room.
+    const bob = await person("bob");
+    const b = client(bob, roomId);
+    await b.session.create();
+    expect(b.session.state).toBe("ready");
   });
 
   it("a non-member is refused", async () => {

@@ -229,9 +229,10 @@ export async function open(room: RoomRef | string): Promise<{ client: Client; no
 }
 
 /** Connects and authenticates. `reply` is `ready`, or `close` with the code. */
-export async function login(room: RoomRef, who: Identity): Promise<{ client: Client; reply: Frame }> {
+export async function login(room: RoomRef, who: Identity, create = true): Promise<{ client: Client; reply: Frame }> {
   const { client, nonce } = await open(room);
-  client.post({ t: "auth", pub: who.id, sig: b64(await who.sign(authBody(nonce, room.bytes, who.pub))) });
+  // `create` is what a client sends when it is willing to found the room; it is ignored once the room exists.
+  client.post({ t: "auth", pub: who.id, sig: b64(await who.sign(authBody(nonce, room.bytes, who.pub))), create });
   return { client, reply: await client.next() };
 }
 

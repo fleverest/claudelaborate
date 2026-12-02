@@ -255,9 +255,9 @@ Auth response, signed bytes:
 
 **HTTP.** `POST /v1/auth/challenge` returns a nonce. `POST /v1/auth/session` exchanges a signature for a bearer token valid for at most one hour. The token is opaque to clients and authenticates the identity, not membership; each room checks membership on every request.
 
-**WebSocket.** The handshake runs in-band (§8.1). A socket gets one `auth` attempt per nonce. The server closes the socket with `4401` if the attempt fails or if any other frame arrives first, with `4403` if the key is not allowed in the room, and with `4408` if no valid `auth` arrives within 10 seconds.
+**WebSocket.** The handshake runs in-band (§8.1). A socket gets one `auth` attempt per nonce. The server closes the socket with `4401` if the attempt fails or if any other frame arrives first, with `4403` if the key is not allowed in the room, with `4404` if the room does not exist and the client did not ask to create it, and with `4408` if no valid `auth` arrives within 10 seconds.
 
-**Creating a room.** A room with an empty log belongs to the first key that authenticates to it. The server records that key as the creator and admits no other key until the creator appends `GENESIS`. From then on only current members are admitted. Room IDs are 128 random bits, so the creator is in practice the only party that knows the ID at this point.
+**Creating a room.** A room with an empty log belongs to the first key that authenticates to it with `create: true` in its `auth` frame. A client sets that flag only when its user asked to create the room, so that a mistaken attempt to join cannot claim it. The server records that key as the creator and admits no other key until the creator appends `GENESIS`. From then on only current members are admitted. Room IDs are 128 random bits, so the creator is in practice the only party that knows the ID at this point.
 
 ## 8. WebSocket protocol
 
@@ -281,8 +281,8 @@ Auth response, signed bytes:
 
 | `t` | Fields | Meaning |
 |---|---|---|
-| `auth` | `pub`, `sig` | Reply to `challenge`. `sig` is over the auth response (§7). |
-| `sync` | `log_after`, `msg_after`, `limit` | Replay all log entries with `seq` above `log_after` (all entries if absent), then up to `limit` messages above `msg_after` (default 0, 200 messages, maximum 1000), then `synced`. |
+| `auth` | `pub`, `sig`, `create` | Reply to `challenge`. `sig` is over the auth response (§7). `create` is `true` when the client is willing to create the room (§7). |
+| `sync` | `log_after`, `msg_after`, `limit` | Replay all log entries with `seq` above `log_after` (all entries if absent), then up to `limit` messages above `msg_after` (default 0, 200 messages, maximum 1000; a `limit` of 0 replays the log only), then `synced`. |
 | `send` | `cid`, `env` | Submit an envelope. `cid` is a client-chosen string of at most 32 characters, echoed in `ack` or `error`. |
 | `append` | `cid`, `entry`, `wraps`, `bundle` | Append a log entry with its wrap records and, for `GENESIS` and `ADD`, the subject's key bundle (§8.4). |
 | `ping` | — | Exactly `{"t":"ping"}`; the server replies exactly `{"t":"pong"}`. |
@@ -310,7 +310,7 @@ The server stores an envelope only if all of these hold. It replies with `error`
 
 On `stale_epoch` or `rekey_required` the client syncs the log, rekeys if needed, re-encrypts, and retries.
 
-Close codes: `4401` authentication failed, `4403` not a member, `4408` authentication timeout, `4429` rate limited.
+Close codes: `4401` authentication failed, `4403` not a member, `4404` no such room, `4408` authentication timeout, `4429` rate limited.
 
 ### 8.4 Server checks on `append`
 

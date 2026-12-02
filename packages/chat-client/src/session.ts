@@ -591,6 +591,8 @@ export class RoomSession {
   }
 
   /** Opens a socket, authenticates, creates the room if asked, and syncs fully. */
+  private mode: "join" | "create" = "join";
+
   private async connectOnce(mode: "join" | "create"): Promise<void> {
     this.connectInFlight = true;
     try {
@@ -601,6 +603,7 @@ export class RoomSession {
   }
 
   private async connectSteps(mode: "join" | "create"): Promise<void> {
+    this.mode = mode;
     await this.loadState();
     const gen = ++this.wsGen;
     this.live = false;
@@ -711,12 +714,14 @@ export class RoomSession {
     const error =
       code === 4403
         ? new SessionError("not_member", `server refused this key (${reason || "4403"})`)
-        : code === 4401
+        : code === 4404
+          ? new SessionError("no_room", "the room does not exist; create it first")
+          : code === 4401
           ? new SessionError("auth_failed", `authentication failed (${reason || "4401"})`)
           : new SessionError("disconnected", `socket closed (${code})`);
     this.dropSocket(error);
     if (this._state === "closed" || this._state === "failed" || this._state === "removed") return;
-    if (code === 4403) return this.fail(error);
+    if (code === 4403 || code === 4404) return this.fail(error);
     if (code === 4401 && this.reconnectAttempts >= 3) return this.fail(error);
     if (this._state === "connecting" || this.connectInFlight) return; // the connect attempt reports the failure
     this.scheduleReconnect();
@@ -967,7 +972,8 @@ export class RoomSession {
       // The host comes from the URL this client dialled, never from the server (§7).
       const sig = await signAuthResponse(this.identity, { nonce, roomId: this.roomId, host: authHost(this.url) });
       this.phase = "auth";
-      this.post({ t: "auth", pub: this.identity.id, sig: b64u(sig) });
+      // `create` tells the server this key is willing to found the room; without it an empty room is refused, not claimed.
+      this.post({ t: "auth", pub: this.identity.id, sig: b64u(sig), ...(this.mode === "create" ? { create: true } : {}) });
       return;
     }
     if (this.phase === "auth") {
