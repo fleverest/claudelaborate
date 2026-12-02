@@ -1,0 +1,13 @@
+{
+  // Tests and scripts run in Node and may use node: modules. They import
+  // ../../src/wire.ts, which is written against the Workers typings, so this
+  // uses those typings (not DOM) plus @types/node.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022"],
+    "types": ["node"],
+    "noUnusedLocals": false,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["test", "scripts", "vitest.config.ts", "../../worker-configuration.d.ts"]
+}

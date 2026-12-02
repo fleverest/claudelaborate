@@ -1,0 +1,6 @@
+{
+  // Workers check for src: only the Workers runtime typings (no DOM, no Node).
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "lib": ["ES2022"], "types": [] },
+  "include": ["src", "../../worker-configuration.d.ts"]
+}

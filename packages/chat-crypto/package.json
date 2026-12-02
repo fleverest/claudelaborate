@@ -1,0 +1,23 @@
+{
+  "name": "chat-crypto",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Client-side cryptography for the claudelaborate protocol (SPEC.md). WebCrypto only, zero dependencies.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "src"],
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.workers.json && tsc -p tsconfig.test.json",
+    "test": "vitest run",
+    "vectors": "node --experimental-strip-types scripts/generate-vectors.ts"
+  }
+}
