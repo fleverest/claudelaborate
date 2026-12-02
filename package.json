@@ -1,0 +1,25 @@
+{
+  "name": "claudelaborate",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:crypto": "npm test -w chat-crypto",
+    "typecheck:crypto": "npm run typecheck -w chat-crypto"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@vitest/runner": "~4.1.12",
+    "@vitest/snapshot": "~4.1.12",
+    "typescript": "^5.9.0",
+    "vitest": "~4.1.12",
+    "wrangler": "^4.170.0"
+  }
+}
