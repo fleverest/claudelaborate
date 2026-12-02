@@ -26,6 +26,10 @@ export type SessionErrorCode =
   | "no_key"
   | "no_bundle"
   | "not_admin"
+  /** `removeMember`/`leave`: the identity is not a member in the verified log (e.g. already removed). */
+  | "not_a_member"
+  /** `leave`: the last admin of a room with other members cannot leave. */
+  | "last_admin"
   | "retries_exhausted"
   | "bad_argument"
   | (string & {});

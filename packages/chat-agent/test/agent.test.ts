@@ -2,12 +2,12 @@
  * The agent SDK and CLI end to end: Node processes' global WebSocket against
  * the real Worker under `wrangler dev`.
  */
-import { mkdtemp, readdir, stat } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newRoomId } from "chat-client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { Agent, createKeyFile, type IncomingMessage } from "../src/index.js";
+import { Agent, createKeyFile, FileStore, type IncomingMessage } from "../src/index.js";
 import { main } from "../src/cli.js";
 import { type DevServer, startServer } from "./server.js";
 
@@ -103,6 +103,68 @@ describe("Agent SDK", () => {
   });
 });
 
+describe("removal (SDK)", () => {
+  it("removes a member, rotating the key for the others only; old epoch keys survive restarts from the file store", async () => {
+    const [homeA, homeB, homeC] = await Promise.all([home(), home(), home()]);
+    const roomId = newRoomId();
+    const a = await Agent.open({ home: homeA, serverUrl: server.url, roomId, session: fast });
+    await a.create();
+    const b = await Agent.open({ home: homeB, serverUrl: server.url, roomId, session: fast });
+    const c = await Agent.open({ home: homeC, serverUrl: server.url, roomId, session: fast });
+    await a.addMember(b.me.bundleText);
+    await a.addMember(c.me.bundleText);
+    const seenByB: IncomingMessage[] = [];
+    const seenByC: IncomingMessage[] = [];
+    b.onMessage((m) => void seenByB.push(m));
+    c.onMessage((m) => void seenByC.push(m));
+    await b.connect();
+    await c.connect();
+    await a.send("before");
+    await until(() => seenByB.length === 1 && seenByC.length === 1, "both read 'before'");
+
+    await expect(b.removeMember(c.id)).rejects.toMatchObject({ code: "not_admin" });
+    await expect(a.removeMember(a.id)).rejects.toMatchObject({ code: "bad_argument" });
+    const removed = await a.removeMember(b.id);
+    expect(removed).toMatchObject({ member: b.id, epoch: 4 });
+    await until(() => b.state === "removed", "b is removed");
+    await a.send("after");
+    await until(() => seenByC.some((m) => m.text === "after"), "c reads 'after'");
+    expect(seenByB.map((m) => m.text)).toEqual(["before"]);
+    expect(c.session.availableEpochs).toEqual([3, 4]);
+    await Promise.all([b.close(), c.close()]);
+
+    // The removed agent's file still holds its old keys; the server no longer admits it.
+    const bKeys = await new FileStore(join(homeB, "state"), roomId, b.me.stateKey).getRoomKeys();
+    expect(bKeys.map((k) => k.epoch).sort()).toEqual([2, 3]);
+    const b2 = await Agent.open({ home: homeB, serverUrl: server.url, roomId, session: fast });
+    await expect(b2.connect()).rejects.toMatchObject({ code: "not_member" });
+
+    // C restarts from its file: the pre-removal key is still there...
+    const c2 = await Agent.open({ home: homeC, serverUrl: server.url, roomId, session: fast });
+    await c2.connect();
+    expect(c2.session.availableEpochs).toEqual([3, 4]);
+    await c2.close();
+    // ...and a copy of the file without cursor or replay guard reads all of history across the removal.
+    const homeC3 = await mkdtemp(join(tmpdir(), "agent-home-"));
+    await copyFile(join(homeC, "identity.json"), join(homeC3, "identity.json"));
+    const stateFile = join(homeC, "state", "rooms", `${roomId}.json`);
+    const state = JSON.parse(await readFile(stateFile, "utf8"));
+    await mkdir(join(homeC3, "state", "rooms"), { recursive: true });
+    await writeFile(join(homeC3, "state", "rooms", `${roomId}.json`), JSON.stringify({ ...state, pinned: null, cursor: null, seen: [], bundles: {} }));
+    const c3 = await Agent.open({ home: homeC3, serverUrl: server.url, roomId, session: fast, deliverHistory: true });
+    const history: IncomingMessage[] = [];
+    c3.onMessage((m) => void history.push(m));
+    await c3.connect();
+    await c3.idle();
+    expect(history.map((m) => [m.text, m.epoch])).toEqual([
+      ["before", 3],
+      ["after", 4],
+    ]);
+    await c3.close();
+    await a.close();
+  });
+});
+
 describe("CLI", () => {
   it("init, bundle, create-room, add, send and listen", async () => {
     const [homeA, homeB] = [await mkdtemp(join(tmpdir(), "cli-a-")), await mkdtemp(join(tmpdir(), "cli-b-"))];
@@ -133,5 +195,46 @@ describe("CLI", () => {
     expect(await listening).toBe(0);
 
     await expect(run(["send", "x", "--home", homeA, "--server", server.url])).rejects.toThrow("--room is required");
+  });
+
+  it("remove and leave", async () => {
+    const homes = await Promise.all([0, 1, 2].map(() => mkdtemp(join(tmpdir(), "cli-rm-"))));
+    const run = async (args: string[]) => {
+      const lines: string[] = [];
+      const code = await main(args, (line) => lines.push(line));
+      return { code, out: lines.join("\n") };
+    };
+    const ids: string[] = [];
+    const bundles: string[] = [];
+    for (const h of homes) {
+      const init = await run(["init", "--home", h]);
+      ids.push(init.out.match(/id:\s+(\S+)/)![1]);
+      bundles.push(init.out.match(/bundle:\s+(\S+)/)![1]);
+    }
+    const [homeA, homeB, homeC] = homes;
+    const roomId = (await run(["create-room", "--home", homeA, "--server", server.url])).out.match(/room: (\S+)/)![1];
+    const common = ["--server", server.url, "--room", roomId];
+    await run(["add", bundles[1], "--home", homeA, ...common]);
+    await run(["add", bundles[2], "--home", homeA, ...common]);
+
+    // A plain member cannot remove.
+    await expect(run(["remove", ids[2], "--home", homeB, ...common])).rejects.toMatchObject({ code: "not_admin" });
+    const removed = await run(["remove", ids[1], "--home", homeA, ...common]);
+    expect(removed.code).toBe(0);
+    expect(removed.out).toMatch(/^removed \S+ \(\w{4}-\w{4}-\w{4}-\w{4}\) at log seq 3; new epoch 4, key wrapped for 2 remaining member\(s\)$/);
+    expect(removed.out).toContain(ids[1]);
+    await expect(run(["send", "x", "--home", homeB, ...common])).rejects.toMatchObject({ code: "not_member" });
+
+    const left = await run(["leave", "--home", homeC, ...common]);
+    expect(left.out).toMatch(/left the room at log seq 4; it is rekey-pending/);
+    // The admin's next send rotates first (REKEY at seq 5, epoch 5).
+    const a = await Agent.open({ home: homeA, serverUrl: server.url, roomId, session: fast });
+    await a.connect();
+    expect(a.session.rekeyPending).toBe(true);
+    const sent = await a.send("alone now");
+    expect(sent.epoch).toBe(5);
+    expect(a.session.logState.seq).toBe(5);
+    expect([...a.session.members.keys()]).toEqual([ids[0]]);
+    await a.close();
   });
 });

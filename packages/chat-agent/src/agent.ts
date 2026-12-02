@@ -139,6 +139,27 @@ export class Agent {
     return this.session.addMember(bundle, { role: options.admin ? 2 : 1, shareHistory: options.shareHistory, expectedId: options.expectedId });
   }
 
+  /**
+   * Removes a member (REMOVE). The agent must be an admin, and cannot remove
+   * itself (use `leave`). The room key is rotated in the same log entry and
+   * the new key is wrapped only for the members who remain, according to the
+   * agent's own verified log. Fails with `not_a_member` if the member is not
+   * (or no longer) in the room.
+   *
+   * @param member identity string (`b64u` Ed25519 key, as printed by `bundle`)
+   */
+  removeMember(member: string) {
+    return this.session.removeMember(member);
+  }
+
+  /**
+   * Leaves the room (LEAVE). The room becomes rekey-pending: the next member
+   * to send rotates the key first. The session ends in the `removed` state.
+   */
+  leave() {
+    return this.session.leave();
+  }
+
   /** Waits until every message handed to handlers so far has been handled. */
   idle(): Promise<void> {
     return this.chain;

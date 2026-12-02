@@ -11,7 +11,7 @@
  * Concurrency model:
  * - Incoming frames are handled strictly one at a time, in arrival order, on a
  *   single promise chain (`frameQueue`). All state changes happen there.
- * - Operations that write to the room (`send*`, `addMember`, `rekey`,
+ * - Operations that write to the room (`send*`, `addMember`, `removeMember`, `leave`, `rekey`,
  *   `appendEntry`) are serialized on a second chain (`opLock`), so retries of
  *   one operation never interleave with another. Each operation retries a
  *   bounded number of times (`maxRetries`).
@@ -296,6 +296,8 @@ export class RoomSession {
   private readonly bundles = new Map<string, VerifiedKeyBundle>();
   /** IDs of envelopes received but not readable (no key): they are not "missing" as parents. */
   private readonly unreadable = new Set<string>();
+  /** `b64u(H(entry))` to seq for every entry verified in this session, to recognise an own append whose reply was lost. */
+  private readonly verifiedHashes = new Map<string, number>();
   private loaded: Promise<void> | null = null;
 
   private _state: SessionState = "idle";
@@ -511,19 +513,91 @@ export class RoomSession {
   }
 
   /**
+   * Removes a member (REMOVE, SPEC §6.2). Only an admin can, and not
+   * themselves (use `leave`). One log entry carries the removal and the
+   * rotation: a fresh room key for the next epoch, wrapped for every member
+   * who remains according to this client's verified log (never the server's
+   * word), uploaded with the entry so the server applies both atomically.
+   *
+   * On `log_conflict` (another member appended first) the client resyncs and
+   * rebuilds the entry on the new verified state with a new key. If the
+   * member is no longer in the verified state at that point (someone else
+   * removed them, or they left), it fails with `not_a_member`: the removal
+   * already happened, and nobody but the remaining members received the key
+   * that rotation introduced. If the server stored this client's entry but
+   * the reply was lost, the entry is recognised in the verified log after
+   * reconnecting and returned as the result.
+   *
+   * @param member the member's identity string (`b64u(ed25519_pub)`) or raw 32-byte public key
+   */
+  async removeMember(member: string | Uint8Array): Promise<AppendResult & { member: string }> {
+    let subject: Uint8Array;
+    try {
+      subject = typeof member === "string" ? fromB64u(member.trim()) : new Uint8Array(member);
+    } catch {
+      throw new SessionError("bad_argument", "a member is given as an identity string (b64u of the Ed25519 key)");
+    }
+    if (subject.length !== 32) throw new SessionError("bad_argument", "a member is a 32-byte Ed25519 public key");
+    const id = b64u(subject);
+    const result = await this.appendWithRetries(() => {
+      if (id === this.identity.id) throw new SessionError("bad_argument", "an admin cannot remove themselves; use leave()");
+      if (roleOfMe(this.log, this.identity.id) !== Role.ADMIN) throw new SessionError("not_admin", "only an admin can remove a member");
+      if (!this.log.members.has(id)) throw new SessionError("not_a_member", `${id} is not a member of the room (already removed, or left)`);
+      return { op: Op.REMOVE, subject, role: Role.NONE };
+    }, "remove");
+    return { ...result, member: id };
+  }
+
+  /**
+   * Leaves the room (LEAVE, SPEC §6.2). Does not rotate the key: the room
+   * becomes rekey-pending, and the next member to send appends a REKEY first,
+   * so nothing is sent under a key this identity still holds. The session
+   * ends in the `removed` state. The last admin of a room that has other
+   * members cannot leave (fails with `last_admin`); promote someone first.
+   */
+  leave(): Promise<AppendResult> {
+    return this.appendWithRetries(() => {
+      const me = this.identity.id;
+      if (!this.log.members.has(me)) throw new SessionError("not_a_member", "this identity is not a member of the room");
+      const others = [...this.log.members].filter(([id]) => id !== me);
+      if (this.log.members.get(me) === Role.ADMIN && others.length > 0 && !others.some(([, role]) => role === Role.ADMIN)) {
+        throw new SessionError("last_admin", "the last admin cannot leave a room with other members; make someone else an admin first");
+      }
+      return { op: Op.LEAVE };
+    }, "leave");
+  }
+
+  /**
    * Appends a log entry built on this client's verified state (the code path
-   * ADD and REKEY use; REMOVE, LEAVE and SET_ROLE can use it too). For a
+   * ADD, REKEY, REMOVE and LEAVE use; SET_ROLE can use it too). For a
    * rotating entry the new key is wrapped for every member after the entry,
    * taken from the verified log, with their verified bundles. Retries on
    * `log_conflict` after resyncing.
    */
   appendEntry(request: EntryRequest): Promise<AppendResult> {
+    return this.appendWithRetries(() => request, "append");
+  }
+
+  /**
+   * Runs one append under the operation lock, retrying on `log_conflict`
+   * (after a resync) and on dropped sockets. `build` is called before every
+   * attempt, on the verified state current at that moment, so preconditions
+   * are re-checked after each resync; every attempt builds a new entry (and,
+   * for a rotation, a new key). An attempt whose reply was lost but which the
+   * verified log shows was stored is the result.
+   */
+  private appendWithRetries(build: () => EntryRequest, what: string): Promise<AppendResult> {
     return this.exclusive(async () => {
       let lastError: unknown = null;
+      // Entries uploaded by earlier attempts whose reply was lost (dropped socket, timeout).
+      const uploaded: AppendResult[] = [];
       for (let attempt = 0; attempt < this.maxRetries; attempt++) {
         await this.ensureReady();
+        // If an earlier attempt was stored after all, the verified log now holds it: that is the result.
+        const landed = uploaded.find((sent) => this.verifiedHashes.get(sent.hash) === sent.seq);
+        if (landed) return landed;
         try {
-          return await this.appendOnce(request);
+          return await this.appendOnce(build(), (sent) => uploaded.push(sent));
         } catch (error) {
           lastError = error;
           const code = (error as SessionError).code;
@@ -535,7 +609,7 @@ export class RoomSession {
           throw error;
         }
       }
-      throw new SessionError("retries_exhausted", "append did not succeed", { cause: lastError });
+      throw new SessionError("retries_exhausted", `${what} did not succeed`, { cause: lastError });
     });
   }
 
@@ -915,7 +989,12 @@ export class RoomSession {
     await this.enqueue(async () => {
       await this.drainBuffered(Number.POSITIVE_INFINITY);
       this.live = true;
+      // A self-REMOVE or LEAVE that arrived between the last `synced` and now was not checked as live.
+      if (this.log.seq >= 0 && !this.log.members.has(this.identity.id)) {
+        throw new SessionError("removed", "this identity is not a member of the room according to the verified log");
+      }
     });
+    if (this.fatalError) throw this.fatalError; // e.g. removed while going live
     const future = this.deferredFuture;
     this.deferredFuture = [];
     for (const frame of future) await this.enqueue(() => this.onMessageFrame(frame, false, true));
@@ -937,6 +1016,11 @@ export class RoomSession {
     let end = waiter.msgAfter;
     while (this.buffered.has(end + 1)) end++;
     await this.drainBuffered(end);
+    // A REMOVE or LEAVE of this identity met while catching up counts only if
+    // the verified log, as far as it now reaches, does not add it back.
+    if (this.log.seq >= 0 && !this.log.members.has(this.identity.id)) {
+      throw new SessionError("removed", "this identity is not a member of the room according to the verified log");
+    }
     if (this.syncWaiter === waiter) this.syncWaiter = null;
     waiter.resolve(frame);
   }
@@ -1056,11 +1140,15 @@ export class RoomSession {
     for (const wrap of wraps) await this.acceptWrap(wrap, next.seq);
 
     this.emitMembership(entry, next, !this.live);
-    this.checkSelfRemoved(entry.op, entry.subject);
+    // While catching up, a REMOVE or LEAVE of this identity may be followed by
+    // a later ADD that brings it back (a re-added member replays the whole
+    // log), so that case is decided in `onSynced` on the final state.
+    if (this.live) this.checkSelfRemoved(entry.op, entry.subject);
   }
 
   private async commitLog(next: LogState): Promise<void> {
     this.log = next;
+    this.verifiedHashes.set(b64u(next.headHash), next.seq);
     if (!this.pinned || next.seq > this.pinned.seq) {
       this.pinned = { seq: next.seq, hash: next.headHash };
       await this.store.setPinnedHead(this.pinned);
@@ -1280,7 +1368,7 @@ export class RoomSession {
    * Builds one entry on the current verified state, uploads it, and on
    * `appended` adopts the state the entry leads to. Not retried here.
    */
-  private async appendOnce(request: EntryRequest): Promise<AppendResult> {
+  private async appendOnce(request: EntryRequest, onUpload?: (sent: AppendResult) => void): Promise<AppendResult> {
     const base = this.log;
     const role = roleOfMe(base, this.identity.id);
     if ((request.op === Op.ADD || request.op === Op.REMOVE || request.op === Op.SET_ROLE) && role !== Role.ADMIN) {
@@ -1324,6 +1412,7 @@ export class RoomSession {
     const hash = b64u(await entryHash(prepared.entry));
     const frame: Frame = { t: "append", entry: b64u(prepared.entry), wraps: prepared.wraps.map(b64u) };
     if (prepared.bundle) frame.bundle = b64u(prepared.bundle);
+    onUpload?.({ seq: prepared.state.seq, epoch: prepared.state.epoch, hash });
     return (await this.request(frame, async (reply) => {
       if (reply.t !== "appended") throw this.serverError(reply);
       // The server says our entry is now at the head. It must be the entry we

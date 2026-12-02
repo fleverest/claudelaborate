@@ -6,6 +6,8 @@
  *   bundle                       print what a room admin needs to add this agent
  *   create-room                  create a new room with this identity as admin
  *   add <bundle>                 add a member to a room (admin only)
+ *   remove <id>                  remove a member and rotate the room key (admin only)
+ *   leave                        leave a room (the next sender rotates the key)
  *   send <text>                  send one message
  *   listen                       print messages as they arrive (Ctrl-C to stop)
  *
@@ -29,6 +31,8 @@ commands:
   bundle                                     print id, fingerprint and key bundle to hand to a room admin
   create-room --server URL [--room ID]       create a room; prints its ID
   add <bundle> --server URL --room ID [--admin] [--share-history] [--expect-id ID]
+  remove <id> --server URL --room ID         remove a member (admin only); rotates the room key
+  leave --server URL --room ID               leave the room; the next sender rotates the key
   send <text> --server URL --room ID
   listen --server URL --room ID [--history] [--json]
 
@@ -111,6 +115,31 @@ export async function main(argv: string[], out: (line: string) => void = console
       const print = await fingerprint(fromB64u(result.member));
       out(`added ${result.member} (${print}) as ${values.admin ? "admin" : "member"} at log seq ${result.seq}, epoch ${result.epoch}`);
       await agent.close();
+      return 0;
+    }
+    case "remove": {
+      const member = rest[0];
+      if (!member) throw new Error("remove needs the member's id (as printed by `bundle`)");
+      const agent = await openAgent(need("room"));
+      await agent.connect();
+      try {
+        const result = await agent.removeMember(member);
+        const print = await fingerprint(fromB64u(result.member));
+        out(`removed ${result.member} (${print}) at log seq ${result.seq}; new epoch ${result.epoch}, key wrapped for ${agent.session.members.size} remaining member(s)`);
+      } finally {
+        await agent.close();
+      }
+      return 0;
+    }
+    case "leave": {
+      const agent = await openAgent(need("room"));
+      await agent.connect();
+      try {
+        const result = await agent.leave();
+        out(`left the room at log seq ${result.seq}; it is rekey-pending until another member rotates the key`);
+      } finally {
+        await agent.close();
+      }
       return 0;
     }
     case "send": {

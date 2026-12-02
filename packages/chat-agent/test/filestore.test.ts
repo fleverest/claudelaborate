@@ -50,6 +50,34 @@ describe("FileStore", () => {
     expect(await new FileStore(join(dir, "state"), roomId, other.stateKey).getRoomKeys()).toEqual([]);
   });
 
+  it("keeps every epoch key when two stores (two processes) write the same room file", async () => {
+    // E.g. `listen` running while `send` or `remove` runs for the same identity and room.
+    const dir = await mkdtemp(join(tmpdir(), "agent-state-"));
+    const me = await createKeyFile(join(dir, "identity.json"));
+    const roomId = newRoomId();
+    const room = Buffer.from(roomId, "base64url");
+    const first = new FileStore(join(dir, "state"), roomId, me.stateKey);
+    await first.putRoomKey(await generateRoomKey(room, 1));
+    // The second process loads now, before the first learns more keys.
+    const second = new FileStore(join(dir, "state"), roomId, me.stateKey);
+    expect((await second.getRoomKeys()).map((k) => k.epoch)).toEqual([1]);
+    const key2 = await generateRoomKey(room, 2);
+    await first.putRoomKey(key2);
+    await first.markSeen("from-first");
+    await first.setPinnedHead({ seq: 5, hash: new Uint8Array(32).fill(5) });
+    // The second process writes afterwards, from its older in-memory state.
+    await second.putRoomKey(await generateRoomKey(room, 3));
+    await second.markSeen("from-second");
+
+    const reopened = new FileStore(join(dir, "state"), roomId, me.stateKey);
+    const keys = (await reopened.getRoomKeys()).sort((a, b) => a.epoch - b.epoch);
+    expect(keys.map((k) => k.epoch)).toEqual([1, 2, 3]);
+    expect(keys[1].raw).toEqual(key2.raw);
+    expect(await reopened.hasSeen("from-first")).toBe(true);
+    expect(await reopened.hasSeen("from-second")).toBe(true);
+    expect((await reopened.getPinnedHead())?.seq).toBe(5);
+  });
+
   it("refuses keys without raw bytes", async () => {
     const dir = await mkdtemp(join(tmpdir(), "agent-state-"));
     const me = await createKeyFile(join(dir, "identity.json"));

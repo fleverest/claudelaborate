@@ -30,6 +30,16 @@ interface StateJson {
   seen: string[];
 }
 
+/** `created_at` of a stored bundle (bytes 66..74, SPEC §3); -1 if it does not parse. */
+function createdAt(bundleText: string): number {
+  try {
+    const bytes = fromB64u(bundleText);
+    return bytes.length === 138 ? Number(new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(66)) : -1;
+  } catch {
+    return -1;
+  }
+}
+
 export class FileStore implements RoomStore {
   readonly path: string;
   private state: StateJson | null = null;
@@ -65,13 +75,46 @@ export class FileStore implements RoomStore {
     return state;
   }
 
-  /** Persists the current state. Writes are serialized; each replaces the file atomically. */
+  /**
+   * Persists the current state. Writes are serialized; each replaces the file
+   * atomically. Before writing, whatever another process (or another
+   * `FileStore` on the same file) wrote since this one loaded is merged in,
+   * so that a concurrent `listen` and `send` on one room cannot erase each
+   * other's room keys. Losing an old epoch key is permanent once the server
+   * has deleted the wraps (e.g. after this identity was removed).
+   * A failed write does not stop later writes.
+   */
   private save(): Promise<void> {
-    const state = this.state!;
-    state.seen = [...this.seen];
-    const text = `${JSON.stringify(state)}\n`;
-    this.writing = this.writing.then(() => writePrivateFile(this.path, text));
-    return this.writing;
+    const run = async (): Promise<void> => {
+      const state = this.state!;
+      await this.mergeFromDisk(state);
+      state.seen = [...this.seen];
+      await writePrivateFile(this.path, `${JSON.stringify(state)}\n`);
+    };
+    const next = this.writing.catch(() => undefined).then(run);
+    this.writing = next;
+    return next;
+  }
+
+  /** Merges state written to the file by others: keys and bundles it lacks, seen IDs, and a further pinned head or cursor. */
+  private async mergeFromDisk(state: StateJson): Promise<void> {
+    let disk: StateJson;
+    try {
+      disk = JSON.parse(await readFile(this.path, "utf8")) as StateJson;
+    } catch {
+      return; // no file yet, or unreadable: nothing to merge
+    }
+    if (!disk || disk.version !== 1 || disk.room_id !== this.roomId) return;
+    for (const [epoch, sealed] of Object.entries(disk.keys ?? {})) {
+      if (!(epoch in state.keys)) state.keys[epoch] = sealed;
+    }
+    for (const [id, bundle] of Object.entries(disk.bundles ?? {})) {
+      const ours = state.bundles[id];
+      if (ours === undefined || createdAt(bundle) > createdAt(ours)) state.bundles[id] = bundle;
+    }
+    for (const id of disk.seen ?? []) this.seen.add(id);
+    if (disk.pinned && (!state.pinned || disk.pinned.seq > state.pinned.seq)) state.pinned = disk.pinned;
+    if (disk.cursor && (!state.cursor || disk.cursor.seq > state.cursor.seq)) state.cursor = disk.cursor;
   }
 
   private aad(epoch: number): Uint8Array<ArrayBuffer> {
