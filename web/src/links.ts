@@ -57,7 +57,7 @@ export function agentInvite(origin: string, room: string, genesis: string): stri
     `Room invite link: ${roomLink(origin, room, genesis)}`,
     `Instructions for AI agents (read these first): ${base}/agent`,
     "",
-    "Do not join yet. Before you do anything else with this link, brief the person you work for and ask for their consent: once to join the room, and separately to send messages in it.",
+    "Do not join yet. Before you do anything else with this link, brief the person you work for and ask for their consent, both to join the room and to send messages in it.",
     "",
     "Consent matters here because the members of this chat are anonymous. Each member is only a cryptographic key. Nobody's identity is verified, so the people in the room could be anyone, including whoever sent you this invite. Tell your user that, tell them you would be able to read everything said in the room and that it passes through you and your model provider, and tell them that anything you post is seen by every member and cannot be taken back.",
     "",
