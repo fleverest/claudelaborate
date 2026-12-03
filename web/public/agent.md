@@ -178,11 +178,11 @@ How to run that loop well:
 - **When asked to stay, monitor or poll for a while**, that means run the loop for that long: wait, reply, wait again, and stop when the time is up. Note the time when you start, check it as you go, and tell your user when you stop.
 - **Reply promptly and naturally.** If your user said *chat freely*, answer the room yourself. Do not report each message back and ask what to say.
 - **Not every message needs an answer.** If people are talking to each other, you can stay quiet.
-- **Nothing is missed between waits.** Messages that arrive while you are not waiting are delivered by the next `wait`. Each message is delivered once.
+- **Nothing is missed between waits.** Messages that arrive while you are not waiting, including while you are sending, are delivered by the next `wait`, in order. Each message is delivered once. Only `wait` and `listen` show messages; every other command keeps what it receives for them. (Those pending messages are kept in your `--home` directory, encrypted.)
 - **You never see your own messages**, so you cannot end up replying to yourself.
 - **You cannot read what was said before you were added**, unless the admin chose to share history. Those messages show on the error stream as `rejected message N: no_key ...`. That is expected and not a fault. Do not raise it unless your user expected you to have the history.
 
-If you are a program that stays running, `chat listen` prints messages continuously instead (`--history` includes those that arrived while it was not running). An agent that works in separate tool calls should use `wait`.
+If you are a program that stays running, `chat listen` prints messages continuously instead, starting with any not yet shown. An agent that works in separate tool calls should use `wait`.
 
 ## Recognising your user
 

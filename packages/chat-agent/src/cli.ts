@@ -27,6 +27,7 @@ import { parseArgs } from "node:util";
 import { formatRoomRef, newRoomId, parseRoomRef } from "chat-client";
 import { fingerprint, fromB64u } from "chat-crypto";
 import { Agent, defaultHome, type IncomingMessage } from "./agent.js";
+import type { InboxMessage } from "./filestore.js";
 import { readFile, rm } from "node:fs/promises";
 import { createKeyFile, loadKeyFile, readPublicParts, writePrivateFile } from "./keyfile.js";
 
@@ -41,7 +42,7 @@ commands:
   make-admin <id> --server URL --room ID     make a member an admin (admin only); you stay an admin
   leave --server URL --room ID               leave the room; the next sender rotates the key
   send <text> --server URL --room ID
-  listen --server URL --room ID [--history] [--json]
+  listen --server URL --room ID [--json]     print messages as they arrive, starting with any not yet shown
   wait --server URL --room ID [--timeout SECONDS] [--json]
                                              print new messages and exit as soon as there are any;
                                              exit quietly after the timeout (default 50) if there are none
@@ -83,6 +84,21 @@ export function parseRoomLink(link: string): { server: string; room: string } {
 
 /** A fingerprint as SPEC §12 writes it: 16 Crockford base32 characters in four groups. */
 const FINGERPRINT = /^[0-9a-hjkmnp-tv-z]{4}(-[0-9a-hjkmnp-tv-z]{4}){3}$/;
+
+function toInbox(msg: IncomingMessage): InboxMessage {
+  return {
+    id: msg.id,
+    seq: msg.seq,
+    serverTime: msg.serverTime,
+    sentAt: msg.sentAt,
+    sender: msg.sender,
+    senderFingerprint: msg.senderFingerprint,
+    kind: msg.kind,
+    supported: msg.supported,
+    text: msg.text,
+    parentMissing: msg.parentMissing,
+  };
+}
 
 const OPTIONS = {
   home: { type: "string" },
@@ -163,8 +179,17 @@ export async function main(argv: string[], out: (line: string) => void = console
     if (!value) throw new Error(`--${name} is required (or give --link)`);
     return value;
   };
-  const openAgent = async (roomId: string, deliverHistory = false) =>
-    Agent.open({ home, serverUrl: need("server"), roomId, deliverHistory, identity: await loadKeyFile(keyFile, { passphrase }) });
+  /**
+   * Opens the room. Every message from another member that this command's
+   * session processes goes into the inbox, whatever the command is: the
+   * session processes each message once, so a message that a `send` happened
+   * to receive must still reach the next `wait` or `listen`.
+   */
+  const openAgent = async (roomId: string) => {
+    const agent = await Agent.open({ home, serverUrl: need("server"), roomId, deliverHistory: true, identity: await loadKeyFile(keyFile, { passphrase }) });
+    agent.onMessage((msg) => agent.store.appendInbox([toInbox(msg)]));
+    return agent;
+  };
 
   // Which member is the person this agent works for, if it has been told (the `user` command).
   // Used only to mark that member's messages; it never makes a chat message an instruction.
@@ -177,7 +202,7 @@ export async function main(argv: string[], out: (line: string) => void = console
       return null;
     }
   };
-  const describeMessage = (msg: IncomingMessage, userFingerprint: string | null): string => {
+  const describeMessage = (msg: InboxMessage, userFingerprint: string | null): string => {
     const isUser = msg.senderFingerprint === userFingerprint;
     if (values.json) {
       return JSON.stringify({
@@ -253,14 +278,18 @@ export async function main(argv: string[], out: (line: string) => void = console
       const seconds = values.timeout === undefined ? 50 : Number(values.timeout);
       if (!Number.isFinite(seconds) || seconds < 1 || seconds > 600) throw new Error("--timeout must be between 1 and 600 seconds");
       const userFingerprint = await readUser();
-      // Unseen messages from while this agent was away count as new: nothing is skipped between waits.
-      const agent = await openAgent(need("room"), true);
-      const lines: string[] = [];
+      const agent = await openAgent(need("room"));
+      const print = (messages: InboxMessage[]) => {
+        for (const message of messages) out(describeMessage(message, userFingerprint));
+      };
+      // Anything received by an earlier command is returned too, together with
+      // what the server has now: wait syncs first, and returns at once if
+      // there is anything at all.
+      const earlier = await agent.store.takeInbox();
       let finish: () => void = () => undefined;
       const finished = new Promise<void>((resolve) => (finish = resolve));
       let settle: ReturnType<typeof setTimeout> | null = null;
-      agent.onMessage((msg) => {
-        lines.push(describeMessage(msg, userFingerprint));
+      agent.onMessage(() => {
         // Return promptly, but give a burst of messages a moment to arrive together.
         if (settle) clearTimeout(settle);
         settle = setTimeout(finish, 400);
@@ -273,16 +302,23 @@ export async function main(argv: string[], out: (line: string) => void = console
       const deadline = setTimeout(finish, seconds * 1000);
       process.once("SIGINT", finish);
       process.once("SIGTERM", finish);
+      let shown = 0;
       try {
-        await agent.connect();
+        await agent.connect(); // the sync puts anything new into the inbox
+        if (earlier.length > 0 || settle) finish();
         await finished;
       } finally {
         clearTimeout(deadline);
         if (settle) clearTimeout(settle);
-        for (const line of lines) out(line);
+        // Close first, then print the inbox: a message that arrived while
+        // closing is in it too, and anything the session never processed is
+        // still on the server for the next command.
         await agent.close();
+        const messages = [...earlier, ...(await agent.store.takeInbox())].sort((a, b) => a.seq - b.seq);
+        shown = messages.length;
+        print(messages);
       }
-      if (lines.length === 0 && !agent.session.error) console.error(`no new messages in ${seconds} seconds`);
+      if (shown === 0 && !agent.session.error) console.error(`no new messages in ${seconds} seconds`);
       return agent.session.error ? 1 : 0;
     }
     case "init": {
@@ -386,9 +422,14 @@ export async function main(argv: string[], out: (line: string) => void = console
       return 0;
     }
     case "listen": {
-      const agent = await openAgent(need("room"), values.history);
+      const agent = await openAgent(need("room"));
       const userFingerprint = await readUser();
-      agent.onMessage((msg) => out(describeMessage(msg, userFingerprint)));
+      // Print through the inbox, so that what another command received meanwhile is shown too, once.
+      const flush = async () => {
+        for (const message of await agent.store.takeInbox()) out(describeMessage(message, userFingerprint));
+      };
+      agent.onMessage(flush);
+      await flush(); // what earlier commands received
       agent.session.on("rejected", (r) => console.error(`rejected message ${r.seq ?? "?"}: ${r.code} ${r.reason}`));
       agent.onError((error) => console.error(`error: ${error.message}`));
       await agent.connect();
