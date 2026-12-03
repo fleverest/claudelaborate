@@ -36,10 +36,32 @@ commands:
   send <text> --server URL --room ID
   listen --server URL --room ID [--history] [--json]
 
-ROOM is what create-room prints: <room id>.<genesis hash>. A bare room id also works,
-but then a first join trusts the server about which room that is.
+ROOM is what create-room prints: <room id>.<genesis hash>. Joining a room for the first
+time needs both parts. In place of --server and --room you can give --link URL: the room
+link as the web app shows it, https://<server>/#/r/<room id>.<genesis hash>.
 
-common options: --home DIR, --key FILE, --passphrase-env NAME`;
+common options: --home DIR, --key FILE, --passphrase-env NAME, --link URL
+
+Instructions written for AI agents are served at <server>/agent.`;
+
+/**
+ * Splits a room link, `https://<server>/#/r/<room id>.<genesis hash>`, into the
+ * server's origin and the room reference. The reference is checked later, when
+ * the session parses it.
+ */
+export function parseRoomLink(link: string): { server: string; room: string } {
+  let url: URL;
+  try {
+    url = new URL(link.trim());
+  } catch {
+    throw new Error("--link must be a room link: https://<server>/#/r/<room id>.<genesis hash>");
+  }
+  const match = /^#\/r\/([^/?#]+)$/.exec(url.hash);
+  if (!match || (url.protocol !== "https:" && url.protocol !== "http:")) {
+    throw new Error("--link must be a room link: https://<server>/#/r/<room id>.<genesis hash>");
+  }
+  return { server: url.origin, room: match[1] };
+}
 
 export async function main(argv: string[], out: (line: string) => void = console.log): Promise<number> {
   const { values, positionals } = parseArgs({
@@ -50,6 +72,7 @@ export async function main(argv: string[], out: (line: string) => void = console
       key: { type: "string" },
       server: { type: "string" },
       room: { type: "string" },
+      link: { type: "string" },
       "passphrase-env": { type: "string" },
       force: { type: "boolean" },
       admin: { type: "boolean" },
@@ -71,9 +94,12 @@ export async function main(argv: string[], out: (line: string) => void = console
   const passphrase = process.env[passphraseEnv] || undefined;
   if (values["passphrase-env"] && passphrase === undefined) throw new Error(`${passphraseEnv} is not set`);
 
+  // A room link as the web app shows it carries both the server and the room reference.
+  const fromLink = values.link === undefined ? null : parseRoomLink(values.link);
+  if (fromLink && (values.server || values.room)) throw new Error("give either --link, or --server and --room, not both");
   const need = (name: "server" | "room"): string => {
-    const value = values[name];
-    if (!value) throw new Error(`--${name} is required`);
+    const value = fromLink ? fromLink[name] : values[name];
+    if (!value) throw new Error(`--${name} is required (or give --link)`);
     return value;
   };
   const openAgent = async (roomId: string, deliverHistory = false) =>

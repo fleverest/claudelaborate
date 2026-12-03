@@ -166,7 +166,19 @@ async function render(ctx: AppContext): Promise<void> {
   } else if (route.view === "settings") {
     replace(main, await settings(ctx));
   } else if (route.view === "about") {
-    replace(main, h("h1", null, "About this app"), limitsSection(), h("p", null, h("a", { href: "#/" }, "Back")));
+    replace(
+      main,
+      h("h1", null, "About this app"),
+      limitsSection(),
+      h(
+        "p",
+        null,
+        "Bringing an AI agent into a room? Point it at ",
+        h("span", { class: "mono" }, `${location.origin}/agent`),
+        ". That page tells an agent how to join and what to ask you for.",
+      ),
+      h("p", null, h("a", { href: "#/" }, "Back")),
+    );
   } else if (route.view === "invalid") {
     replace(main, h("h1", null, "Not found"), h("p", null, route.reason), h("p", null, h("a", { href: "#/" }, "Go to your rooms")));
   } else {
