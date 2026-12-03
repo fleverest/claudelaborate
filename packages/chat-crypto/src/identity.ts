@@ -13,7 +13,7 @@
  * caller makes the backup from the `IdentitySecret` straight away (see
  * backup.ts) and then drops the secret.
  */
-import { type Bytes, b64u, concat, copy, equal, readU64, u64 } from "./bytes.js";
+import { type Bytes, b64u, concat, copy, equal, readU64, u64, utf8 } from "./bytes.js";
 import { CryptoError } from "./errors.js";
 import { PUBLIC_KEY_BYTES, SIGNATURE_BYTES, type Signer, sign, verify } from "./sig.js";
 
@@ -62,9 +62,8 @@ export interface IdentitySecret {
   x25519: Bytes[];
 }
 
-// PKCS #8 encodings of Ed25519 and X25519 private keys are a fixed 16-byte
-// prefix followed by the 32 raw bytes (RFC 8410).
-const PKCS8_ED25519 = Uint8Array.from([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
+// The PKCS #8 encoding of an X25519 private key is a fixed 16-byte prefix
+// followed by the 32 raw bytes (RFC 8410).
 const PKCS8_X25519 = Uint8Array.from([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20]);
 
 const subtle = (): SubtleCrypto => crypto.subtle;
@@ -80,27 +79,113 @@ function jwkBytes(jwk: JsonWebKey, field: "d" | "x"): Bytes {
   return out;
 }
 
-/** Imports 32 private key bytes, returning the public key and a non-extractable private key. */
+// ------------------------------------------------------------ public keys
+//
+// Firefox cannot export the public half of an Ed25519 or X25519 key that was
+// imported from its private bytes (PKCS #8), so the public key cannot be
+// learnt by import-then-export there. It is computed instead, with every
+// secret-dependent step done by WebCrypto itself:
+//
+//   X25519:  pub = X25519(priv, 9), the base point.
+//   Ed25519: the scalar is a = clamp(SHA-512(seed)[0..32]), and X25519 with
+//            those 32 bytes (which X25519 clamps the same way) gives the
+//            Montgomery u of a·B. Ed25519's y is (u - 1) / (u + 1) mod p, which
+//            is public arithmetic. The encoding needs x's sign bit as well;
+//            both values are tried, and the one whose test signature verifies
+//            is kept, so a wrong result cannot get through.
+
+const FIELD_P = (1n << 255n) - 19n;
+
+function toBigLE(bytes: Uint8Array): bigint {
+  let n = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(bytes[i]);
+  return n;
+}
+
+function fromBigLE(n: bigint): Bytes {
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++, n >>= 8n) out[i] = Number(n & 0xffn);
+  return out;
+}
+
+function modPow(base: bigint, exponent: bigint): bigint {
+  let result = 1n;
+  base %= FIELD_P;
+  for (; exponent > 0n; exponent >>= 1n, base = (base * base) % FIELD_P) if (exponent & 1n) result = (result * base) % FIELD_P;
+  return result;
+}
+
+/** X25519(scalar, 9): the public key of 32 raw X25519 private key bytes. */
+async function x25519BasePoint(scalar: Uint8Array): Promise<Bytes> {
+  const pkcs8 = concat(PKCS8_X25519, scalar);
+  try {
+    const privateKey = await subtle().importKey("pkcs8", pkcs8, "X25519", false, ["deriveBits"]);
+    const base = new Uint8Array(32);
+    base[0] = 9;
+    const publicKey = await subtle().importKey("raw", base, "X25519", false, []);
+    // Cast: the Workers typings spell this member `$public`; every runtime reads `public`.
+    const algorithm = { name: "X25519", public: publicKey } as unknown as Parameters<SubtleCrypto["deriveBits"]>[0];
+    return new Uint8Array(await subtle().deriveBits(algorithm, privateKey, 256));
+  } finally {
+    pkcs8.fill(0);
+  }
+}
+
+/**
+ * The public key for 32 private key bytes, without exporting anything.
+ * Exported for tests, which check it against keys the platform made.
+ */
+export async function derivePublicKey(raw: Uint8Array, algorithm: "Ed25519" | "X25519"): Promise<Bytes> {
+  if (raw.length !== 32) throw new TypeError(`${algorithm} private key must be 32 bytes`);
+  if (algorithm === "X25519") return x25519BasePoint(raw);
+
+  const digest = new Uint8Array(await subtle().digest("SHA-512", copy(raw)));
+  const u = toBigLE(await x25519BasePoint(digest.subarray(0, 32)));
+  digest.fill(0);
+  const y = (((u - 1n + FIELD_P) % FIELD_P) * modPow(u + 1n, FIELD_P - 2n)) % FIELD_P;
+  const message = utf8("claudelaborate/v1/derive-public-key");
+  for (const sign of [0, 0x80]) {
+    const candidate = fromBigLE(y);
+    candidate[31] |= sign;
+    try {
+      const signing = await importOkpJwk(raw, candidate, "Ed25519", false);
+      const signature = await subtle().sign("Ed25519", signing, message);
+      const verifying = await subtle().importKey("raw", candidate, "Ed25519", false, ["verify"]);
+      if (await subtle().verify("Ed25519", verifying, signature, message)) return candidate;
+    } catch {
+      // A platform that checks the pair on import refuses the wrong candidate.
+    }
+  }
+  throw new CryptoError("malformed", "could not work out the Ed25519 public key");
+}
+
+/** Imports a private key from its bytes and its public key, as JWK: the form every platform, Firefox included, handles. */
+function importOkpJwk(raw: Uint8Array, pub: Uint8Array, algorithm: "Ed25519" | "X25519", extractable: boolean): Promise<CryptoKey> {
+  const usages: Usages = algorithm === "Ed25519" ? ["sign"] : ["deriveBits"];
+  return subtle().importKey("jwk", { kty: "OKP", crv: algorithm, d: b64u(raw), x: b64u(pub) }, algorithm, extractable, usages);
+}
+
+/**
+ * Imports 32 private key bytes, returning the public key and a non-extractable
+ * private key. `knownPub` skips working out the public key (a freshly
+ * generated key comes with it).
+ */
 async function importPrivate(
   raw: Uint8Array,
   algorithm: "Ed25519" | "X25519",
+  knownPub?: Uint8Array,
 ): Promise<{ pub: Bytes; privateKey: CryptoKey }> {
   if (raw.length !== 32) throw new TypeError(`${algorithm} private key must be 32 bytes`);
-  const pkcs8 = concat(algorithm === "Ed25519" ? PKCS8_ED25519 : PKCS8_X25519, raw);
-  const usages: Usages = algorithm === "Ed25519" ? ["sign"] : ["deriveBits"];
-  // A short-lived extractable copy is the only portable way to learn the public key.
-  const temporary = await subtle().importKey("pkcs8", pkcs8, algorithm, true, usages);
-  const pub = jwkBytes((await subtle().exportKey("jwk", temporary)) as JsonWebKey, "x");
-  const privateKey = await subtle().importKey("pkcs8", pkcs8, algorithm, false, usages);
-  pkcs8.fill(0);
-  return { pub, privateKey };
+  const pub = knownPub ? copy(knownPub) : await derivePublicKey(raw, algorithm);
+  return { pub, privateKey: await importOkpJwk(raw, pub, algorithm, false) };
 }
 
-/** Generates 32 private key bytes for `algorithm` with WebCrypto's generator. */
-async function generatePrivate(algorithm: "Ed25519" | "X25519"): Promise<Bytes> {
+/** Generates a key pair for `algorithm` with WebCrypto, returning its private bytes and public key. */
+async function generatePrivate(algorithm: "Ed25519" | "X25519"): Promise<{ raw: Bytes; pub: Bytes }> {
   const usages: Usages = algorithm === "Ed25519" ? ["sign", "verify"] : ["deriveBits"];
   const pair = (await subtle().generateKey(algorithm, true, usages)) as CryptoKeyPair;
-  return jwkBytes((await subtle().exportKey("jwk", pair.privateKey)) as JsonWebKey, "d");
+  const jwk = (await subtle().exportKey("jwk", pair.privateKey)) as JsonWebKey;
+  return { raw: jwkBytes(jwk, "d"), pub: jwkBytes(jwk, "x") };
 }
 
 /**
@@ -128,11 +213,14 @@ export async function importIdentity(secret: IdentitySecret): Promise<Identity> 
  * are available: make a backup from it now if one is wanted, then drop it.
  */
 export async function generateIdentity(): Promise<{ identity: Identity; secret: IdentitySecret }> {
-  const secret: IdentitySecret = {
-    ed25519Seed: await generatePrivate("Ed25519"),
-    x25519: [await generatePrivate("X25519")],
-  };
-  return { identity: await importIdentity(secret), secret };
+  const ed = await generatePrivate("Ed25519");
+  const x = await generatePrivate("X25519");
+  const secret: IdentitySecret = { ed25519Seed: ed.raw, x25519: [x.raw] };
+  // The public keys came with the generated pairs; nothing needs working out.
+  const signing = await importPrivate(ed.raw, "Ed25519", ed.pub);
+  const exchange = await importPrivate(x.raw, "X25519", x.pub);
+  const identity: Identity = { ed25519Pub: signing.pub, id: b64u(signing.pub), signingKey: signing.privateKey, x25519: exchange, previousX25519: [] };
+  return { identity, secret };
 }
 
 /**
@@ -142,8 +230,9 @@ export async function generateIdentity(): Promise<{ identity: Identity; secret: 
  * the backup again. Publish a new key bundle afterwards.
  */
 export async function rotateX25519(identity: Identity): Promise<{ identity: Identity; x25519Private: Bytes }> {
-  const x25519Private = await generatePrivate("X25519");
-  const pair = await importPrivate(x25519Private, "X25519");
+  const generated = await generatePrivate("X25519");
+  const x25519Private = generated.raw;
+  const pair = await importPrivate(x25519Private, "X25519", generated.pub);
   return {
     identity: { ...identity, x25519: pair, previousX25519: [identity.x25519, ...identity.previousX25519] },
     x25519Private,
