@@ -245,6 +245,17 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     }
   }
 
+  async function doMakeAdmin(id: string, slot: HTMLElement): Promise<void> {
+    replace(slot, h("p", null, "Making admin…"));
+    try {
+      await controller.makeAdmin(id);
+      // On success the member list re-renders (the role changed), which clears this slot.
+      ctx.announce(`${names.label(id)} is now an admin.`);
+    } catch (error) {
+      replace(slot, h("p", { class: "error", role: "alert" }, `Could not make admin: ${(error as Error).message}`));
+    }
+  }
+
   // ---- sending
   let sending = false;
   async function send(): Promise<void> {
@@ -470,7 +481,8 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
   let membersKey = "";
   function renderMembers(): void {
     const members = [...controller.members.entries()].sort((a, b) => b[1] - a[1] || names.label(a[0]).localeCompare(names.label(b[0])));
-    const key = [controller.phase, nickVersion, ...members.map(([id, role]) => `${id}:${role}:${names.fingerprintOf(id)}`)].join("|");
+    const canPromote = controller.phase === "ready" && controller.isAdmin;
+    const key = [controller.phase, canPromote, nickVersion, ...members.map(([id, role]) => `${id}:${role}:${names.fingerprintOf(id)}`)].join("|");
     if (key === membersKey) return;
     membersKey = key;
     if (members.length === 0) {
@@ -496,12 +508,41 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
           },
           "Nickname",
         );
+        const adminSlot = h("div");
+        const promoteButton =
+          canPromote && role !== Role.ADMIN && id !== stored.identity.id
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  class: "small-btn",
+                  on: {
+                    click: () => {
+                      if (adminSlot.firstChild) return replace(adminSlot);
+                      const yes = h("button", { type: "button", class: "primary", on: { click: () => void doMakeAdmin(id, adminSlot) } }, `Make ${names.label(id)} an admin`);
+                      replace(
+                        adminSlot,
+                        h(
+                          "div",
+                          { class: "confirm-box", role: "group", aria: { label: "Confirm making this member an admin" } },
+                          h("p", null, "Admins can add and remove people, and make others admins. You stay an admin too. All admins have the same powers, so they could also remove you."),
+                          h("p", { class: "row" }, yes, h("button", { type: "button", on: { click: () => replace(adminSlot) } }, "Cancel")),
+                        ),
+                      );
+                      yes.focus();
+                    },
+                  },
+                },
+                "Make admin",
+              )
+            : null;
         return h(
           "li",
           null,
-          h("div", { class: "row" }, senderBlock(id), h("span", { class: "tag" }, roleName(role)), id === stored.identity.id ? null : editButton),
+          h("div", { class: "row" }, senderBlock(id), h("span", { class: "tag" }, roleName(role)), id === stored.identity.id ? null : editButton, promoteButton),
           identityDetails(ctx, id),
           editorSlot,
+          adminSlot,
         );
       }),
     );

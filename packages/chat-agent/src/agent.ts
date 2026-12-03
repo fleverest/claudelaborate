@@ -154,6 +154,17 @@ export class Agent {
   }
 
   /**
+   * Makes a member an admin (SET_ROLE). The agent must be an admin, and stays
+   * one. Fails with `not_a_member` if they are not in the room, and with
+   * `already_admin` if they are an admin already.
+   *
+   * @param member identity string (`b64u` Ed25519 key, as printed by `bundle`)
+   */
+  makeAdmin(member: string) {
+    return this.session.makeAdmin(member);
+  }
+
+  /**
    * Leaves the room (LEAVE). The room becomes rekey-pending: the next member
    * to send rotates the key first. The session ends in the `removed` state.
    */
