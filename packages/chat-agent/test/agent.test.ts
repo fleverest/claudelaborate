@@ -189,7 +189,7 @@ describe("CLI", () => {
     const roomId = created.out.match(/room: (\S+)/)![1];
     const added = await run(["add", bundleB, "--home", homeA, "--server", server.url, "--room", roomId, "--expect-id", idB]);
     expect(added.out).toMatch(new RegExp(`added ${idB.replace(/[-]/g, "\\-")} \\(\\w{4}-\\w{4}-\\w{4}-\\w{4}\\) as member at log seq 1, epoch 2`));
-    expect((await run(["send", "hello from the cli", "--home", homeA, "--server", server.url, "--room", roomId])).code).toBe(0);
+    expect((await run(["send", "--force", "hello from the cli", "--home", homeA, "--server", server.url, "--room", roomId])).code).toBe(0);
 
     // listen with --history prints the message, then stops when the session is closed.
     const lines: string[] = [];
@@ -373,7 +373,7 @@ describe("commands for an agent working turn by turn", () => {
     const started = Date.now();
     const waiting = run(["wait", "--home", r.homeB, "--link", r.link, "--timeout", "30"]);
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    await run(["send", "are you there?", "--home", r.homeA, "--link", r.link]);
+    await run(["send", "--force", "are you there?", "--home", r.homeA, "--link", r.link]);
     const result = await waiting;
     expect(result.code).toBe(0);
     expect(result.lines).toHaveLength(1);
@@ -383,8 +383,8 @@ describe("commands for an agent working turn by turn", () => {
 
   it("wait picks up what arrived while nobody was waiting, once, and is quiet when there is nothing", async () => {
     const r = await room();
-    await run(["send", "first", "--home", r.homeA, "--link", r.link]);
-    await run(["send", "second", "--home", r.homeA, "--link", r.link]);
+    await run(["send", "--force", "first", "--home", r.homeA, "--link", r.link]);
+    await run(["send", "--force", "second", "--home", r.homeA, "--link", r.link]);
     const caught = await run(["wait", "--home", r.homeB, "--link", r.link, "--timeout", "20"]);
     expect(caught.lines.map((line) => line.split(": ")[1])).toEqual(["first", "second"]);
     // Nothing new: it runs out its (short) timeout and prints nothing.
@@ -414,7 +414,7 @@ describe("commands for an agent working turn by turn", () => {
     expect(recorded.out).toMatch(/recognition only/);
     expect((await run(["user", "--home", r.homeB])).out).toBe(`your user is ${r.a.print}`);
 
-    await run(["send", "it's me", "--home", r.homeA, "--link", r.link]);
+    await run(["send", "--force", "it's me", "--home", r.homeA, "--link", r.link]);
     const marked = await run(["wait", "--home", r.homeB, "--link", r.link, "--timeout", "20"]);
     expect(marked.lines[0]).toMatch(new RegExp(` ${r.a.print} \\(your user\\): it's me$`));
     const { lines } = await run(["members", "--home", r.homeB, "--link", r.link]);
@@ -446,7 +446,7 @@ describe("no message is lost between commands", () => {
     const ref = (await run(["create-room", "--home", homeA, "--server", server.url])).lines[0].split(" ")[1];
     const link = `${server.url}/#/r/${ref}`;
     await run(["add", bundle, "--home", homeA, "--link", link]);
-    const say = (text: string) => run(["send", text, "--home", homeA, "--link", link]);
+    const say = (text: string) => run(["send", "--force", text, "--home", homeA, "--link", link]);
     const agent = (...args: string[]) => run([...args, "--home", homeB, "--link", link]);
     return { homeB, link, say, agent };
   }
@@ -457,7 +457,7 @@ describe("no message is lost between commands", () => {
     await r.say("question one");
     expect(texts((await r.agent("wait", "--timeout", "20")).lines)).toEqual(["question one"]);
     await r.say("lol I don't think this is useful");
-    await r.agent("send", "an answer to question one");
+    await r.agent("send", "--force", "an answer to question one");
     expect(texts((await r.agent("wait", "--timeout", "20")).lines)).toEqual(["lol I don't think this is useful"]);
   });
 
@@ -466,7 +466,7 @@ describe("no message is lost between commands", () => {
     await r.say("one");
     await r.agent("members");
     await r.say("two");
-    await r.agent("send", "hi");
+    await r.agent("send", "--force", "hi");
     await r.say("three");
     expect(texts((await r.agent("wait", "--timeout", "20")).lines)).toEqual(["one", "two", "three"]);
   });
@@ -487,7 +487,7 @@ describe("no message is lost between commands", () => {
   it("listen shows what earlier commands received, then what arrives", async () => {
     const r = await room();
     await r.say("before");
-    await r.agent("send", "hi");
+    await r.agent("send", "--force", "hi");
     const lines: string[] = [];
     const listening = main(["listen", "--home", r.homeB, "--link", r.link], (l) => lines.push(l));
     await until(() => lines.length >= 1, "listen prints the pending message");
@@ -508,5 +508,84 @@ describe("no message is lost between commands", () => {
     const raw = await readFile(join(r.homeB, "state", "rooms", inbox), "utf8");
     expect(raw).not.toContain("secret");
     expect(texts((await r.agent("wait", "--timeout", "20")).lines)).toEqual(["a secret sentence"]);
+  });
+});
+
+describe("send checks for messages the agent has not seen", () => {
+  const run = async (args: string[]) => {
+    const lines: string[] = [];
+    const code = await main(args, (line) => lines.push(line));
+    return { code, lines };
+  };
+  async function room() {
+    const [homeA, homeB] = await Promise.all([0, 1].map(() => mkdtemp(join(tmpdir(), "cli-send-"))));
+    await run(["init", "--home", homeA]);
+    const b = await run(["init", "--home", homeB]);
+    const bundle = b.lines.find((l) => l.startsWith("bundle:"))!.split(/\s+/)[1];
+    const ref = (await run(["create-room", "--home", homeA, "--server", server.url])).lines[0].split(" ")[1];
+    const link = `${server.url}/#/r/${ref}`;
+    await run(["add", bundle, "--home", homeA, "--link", link]);
+    return {
+      homeA,
+      homeB,
+      link,
+      say: (text: string) => run(["send", "--force", text, "--home", homeA, "--link", link]),
+      agent: (...args: string[]) => run([...args, "--home", homeB, "--link", link]),
+    };
+  }
+
+  it("does not send if a message arrived that the agent has not seen, and shows it instead", async () => {
+    const r = await room();
+    await r.say("wait, one more thing");
+    const attempt = await r.agent("send", "--quiet", "0", "my reply");
+    expect(attempt.code).toBe(3);
+    expect(attempt.lines[0]).toMatch(/^not sent: 1 new message arrived first/);
+    expect(attempt.lines[1]).toMatch(/: wait, one more thing$/);
+    // Shown once: the next wait does not repeat it, and the retry goes through.
+    expect((await r.agent("wait", "--timeout", "2")).lines).toEqual([]);
+    const retry = await r.agent("send", "--quiet", "0", "my reply, revised");
+    expect(retry.code).toBe(0);
+    expect(retry.lines[0]).toMatch(/^sent /);
+  });
+
+  it("catches a message that arrives during the quiet period", async () => {
+    const r = await room();
+    const attempt = r.agent("send", "--quiet", "4", "my reply");
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await r.say("hold on");
+    expect((await attempt).code).toBe(3);
+  });
+
+  it("sends after the quiet period when nothing new arrived", async () => {
+    const r = await room();
+    const started = Date.now();
+    const sent = await r.agent("send", "--quiet", "2", "hello");
+    expect(sent.code).toBe(0);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2000);
+  });
+
+  it("--force sends at once and leaves unseen messages for the next wait", async () => {
+    const r = await room();
+    await r.say("unseen");
+    expect((await r.agent("send", "--force", "anyway")).code).toBe(0);
+    expect((await r.agent("wait", "--timeout", "10")).lines.map((l) => l.split(": ")[1])).toEqual(["unseen"]);
+  });
+
+  it("remembers the last link, and takes one from CLAUDELABORATE_LINK", async () => {
+    const r = await room();
+    await r.agent("members"); // gives this home the link once
+    await r.say("one");
+    // The room was given with --link before, so it can be left out now.
+    const remembered = await run(["wait", "--home", r.homeB, "--timeout", "10"]);
+    expect(remembered.lines.map((l) => l.split(": ")[1])).toEqual(["one"]);
+    const fresh = await mkdtemp(join(tmpdir(), "cli-send-"));
+    await copyFile(join(r.homeB, "identity.json"), join(fresh, "identity.json"));
+    await expect(run(["members", "--home", fresh])).rejects.toThrow(/CLAUDELABORATE_LINK/);
+    process.env.CLAUDELABORATE_LINK = r.link;
+    try {
+      expect((await run(["members", "--home", fresh])).lines[0]).toBe("2 members, epoch 2:");
+    } finally {
+      delete process.env.CLAUDELABORATE_LINK;
+    }
   });
 });

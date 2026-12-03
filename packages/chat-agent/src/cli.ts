@@ -41,7 +41,10 @@ commands:
   remove <id> --server URL --room ID         remove a member (admin only); rotates the room key
   make-admin <id> --server URL --room ID     make a member an admin (admin only); you stay an admin
   leave --server URL --room ID               leave the room; the next sender rotates the key
-  send <text> --server URL --room ID
+  send <text> --server URL --room ID [--quiet SECONDS] [--force]
+                                             waits --quiet seconds (default 5); if new messages arrived
+                                             that you have not seen, prints them and exits 3 without
+                                             sending. --force sends at once, without checking
   listen --server URL --room ID [--json]     print messages as they arrive, starting with any not yet shown
   wait --server URL --room ID [--timeout SECONDS] [--json]
                                              print new messages and exit as soon as there are any;
@@ -57,6 +60,9 @@ time needs both parts. In place of --server and --room you can give --link URL: 
 link as the web app shows it, https://<server>/#/r/<room id>.<genesis hash>.
 
 common options: --home DIR, --key FILE, --passphrase-env NAME, --link URL
+
+Defaults: --home from CLAUDELABORATE_HOME (else ~/.claudelaborate). The room from
+CLAUDELABORATE_LINK, else the last --link given with this home, so it can be left out.
 
 Instructions written for AI agents are served at <server>/agent.`;
 
@@ -107,12 +113,13 @@ const OPTIONS = {
   room: { type: "string" },
   link: { type: "string" },
   "passphrase-env": { type: "string" },
-  force: { type: "boolean" },
   admin: { type: "boolean" },
   "share-history": { type: "boolean" },
   "expect-id": { type: "string" },
   history: { type: "boolean" },
   timeout: { type: "string" },
+  quiet: { type: "string" },
+  force: { type: "boolean" },
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
 } as const;
@@ -172,11 +179,20 @@ export async function main(argv: string[], out: (line: string) => void = console
   if (values["passphrase-env"] && passphrase === undefined) throw new Error(`${passphraseEnv} is not set`);
 
   // A room link as the web app shows it carries both the server and the room reference.
-  const fromLink = values.link === undefined ? null : parseRoomLink(values.link);
-  if (fromLink && (values.server || values.room)) throw new Error("give either --link, or --server and --room, not both");
+  if (values.link !== undefined && (values.server || values.room)) throw new Error("give either --link, or --server and --room, not both");
+  // The room comes from, in order: --link, or --server and --room; then CLAUDELABORATE_LINK;
+  // then the last room link this home used, so an agent need not repeat it on every command.
+  const linkFile = join(home, "link.txt");
+  let linkText = values.link;
+  if (linkText === undefined && !values.server && !values.room) {
+    linkText = process.env.CLAUDELABORATE_LINK || (await readFile(linkFile, "utf8").then((t) => t.trim(), () => undefined)) || undefined;
+  }
+  const fromLink = linkText === undefined ? null : parseRoomLink(linkText);
+  // Remember an explicitly given link for next time.
+  if (values.link !== undefined && fromLink) await writePrivateFile(linkFile, `${values.link.trim()}\n`).catch(() => undefined);
   const need = (name: "server" | "room"): string => {
     const value = fromLink ? fromLink[name] : values[name];
-    if (!value) throw new Error(`--${name} is required (or give --link)`);
+    if (!value) throw new Error(`--${name} is required (or give --link, or set CLAUDELABORATE_LINK)`);
     return value;
   };
   /**
@@ -414,12 +430,31 @@ export async function main(argv: string[], out: (line: string) => void = console
     case "send": {
       const text = rest.join(" ");
       if (!text) throw new Error("send needs text");
+      const quiet = values.quiet === undefined ? 5 : Number(values.quiet);
+      if (!Number.isFinite(quiet) || quiet < 0 || quiet > 120) throw new Error("--quiet must be between 0 and 120 seconds");
       const agent = await openAgent(need("room"));
-      await agent.connect();
-      const sent = await agent.send(text);
-      out(`sent ${sent.id}`);
-      await agent.close();
-      return 0;
+      try {
+        await agent.connect(); // syncs: anything that arrived meanwhile goes to the inbox
+        if (!values.force) {
+          // Give the room a moment, then check: if anyone has said something
+          // the agent has not seen, the reply was written without it. Show
+          // those messages instead of sending, so the reply can be reconsidered.
+          if (quiet > 0) await new Promise((resolve) => setTimeout(resolve, quiet * 1000));
+          await agent.idle();
+          const unseen = await agent.store.takeInbox();
+          if (unseen.length > 0) {
+            const userFingerprint = await readUser();
+            out(`not sent: ${unseen.length} new message${unseen.length === 1 ? "" : "s"} arrived first. Read ${unseen.length === 1 ? "it" : "them"}, then send again, changed or as it was:`);
+            for (const message of unseen) out(describeMessage(message, userFingerprint));
+            return 3;
+          }
+        }
+        const sent = await agent.send(text);
+        out(`sent ${sent.id}`);
+        return 0;
+      } finally {
+        await agent.close();
+      }
     }
     case "listen": {
       const agent = await openAgent(need("room"));
