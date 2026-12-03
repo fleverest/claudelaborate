@@ -101,6 +101,71 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
   const addSection = h("div", { class: "add-member" });
   const labelInput = h("input", { type: "text", maxlength: MAX_LABEL, value: record.label, autocomplete: "off" });
   const linkResult = h("span", { role: "status", class: "copy-result" });
+  // ---- deleting this chat from this device, optionally leaving the room
+  const deleteSlot = h("div");
+  const leaveBox = h("input", { type: "checkbox", id: "delete-and-leave", checked: true });
+  const leaveRow = h(
+    "p",
+    null,
+    leaveBox,
+    " ",
+    h("label", { for: "delete-and-leave" }, "Also leave the room"),
+    h("span", { class: "hint", id: "leave-hint" }, " You stop being a member: you can no longer read what is said there, and you would need to be added again to come back."),
+  );
+  const deleteButton = h("button", { type: "button", class: "danger" }, "Delete this chat…");
+  deleteButton.addEventListener("click", () => {
+    if (deleteSlot.firstChild) return replace(deleteSlot);
+    const member = controller.phase === "ready";
+    const leave = member && leaveBox.checked;
+    const result = h("p", { role: "status" });
+    const yes = h("button", { type: "button", class: "danger" }, leave ? "Leave and delete" : "Delete");
+    yes.addEventListener("click", async () => {
+      yes.disabled = true;
+      result.textContent = leave ? "Leaving the room…" : "Deleting…";
+      try {
+        await controller.deleteChat({ leave });
+        ctx.announce(leave ? "You left the room, and the chat was deleted from this device." : "Chat deleted from this device.");
+        ctx.refreshSidebar();
+        ctx.navigate("#/");
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        result.textContent =
+          code === "last_admin"
+            ? "You are the only admin, so you cannot leave while others are in the room. Make someone else an admin first, or delete without leaving."
+            : `Could not delete: ${(error as Error).message}`;
+        yes.disabled = false;
+      }
+    });
+    replace(
+      deleteSlot,
+      h(
+        "div",
+        { class: "confirm-box", role: "alertdialog", aria: { label: "Confirm deleting this chat" } },
+        h(
+          "p",
+          null,
+          leave
+            ? "You will leave the room, and its messages and keys will be deleted from this browser. The other members keep their copies."
+            : member
+              ? "Its messages and keys will be deleted from this browser, but you stay a member. Opening the room's link again would bring it back, without the old messages."
+              : "It will be removed from your chats on this device.",
+        ),
+        h("p", { class: "row" }, yes, h("button", { type: "button", on: { click: () => (replace(deleteSlot), deleteButton.focus()) } }, "Cancel")),
+        result,
+      ),
+    );
+    yes.focus();
+  });
+  const deleteSection = h(
+    "section",
+    { class: "dialog-section" },
+    h("h3", null, "Delete this chat"),
+    h("p", { class: "hint" }, "Deletes this chat and its history from this browser only."),
+    leaveRow,
+    h("p", null, deleteButton),
+    deleteSlot,
+  );
+
   const linkPanel = h(
     "div",
     null,
@@ -186,6 +251,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
       ),
       h("p", { class: "small mono break" }, `Room ID ${record.room}`),
     ),
+    deleteSection,
   );
 
   const tabs: Record<InfoTab, { button: HTMLButtonElement; panel: HTMLElement }> = {
@@ -194,7 +260,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
       panel: h("div", null, h("p", { class: "hint" }, "Taken from the membership log as verified by this browser, not from the server's say-so."), memberList),
     },
     add: { button: h("button", { type: "button", role: "tab", id: "tab-add" }, "Add someone"), panel: addSection },
-    link: { button: h("button", { type: "button", role: "tab", id: "tab-link" }, "Link & name"), panel: linkPanel },
+    link: { button: h("button", { type: "button", role: "tab", id: "tab-link" }, "Settings"), panel: linkPanel },
   };
   let currentTab: InfoTab = "members";
   function selectTab(tab: InfoTab): void {
@@ -425,6 +491,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     composerNote.textContent = problem ?? "Enter sends, Shift+Enter adds a line. Encrypted in this browser before it is sent.";
     composerNote.classList.toggle("visually-hidden", problem === null);
     tabs.add.button.hidden = !(controller.phase === "ready" && controller.isAdmin);
+    leaveRow.hidden = controller.phase !== "ready";
     if (tabs.add.button.hidden && currentTab === "add") selectTab("members");
     if (controller.phase !== lastPhase) {
       lastPhase = controller.phase;
@@ -699,6 +766,54 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
                 "Make admin",
               )
             : null;
+        // Admins can remove members who are not admins (an admin leaves on their own).
+        const removeSlot = h("div");
+        const removeButton =
+          canPromote && role !== Role.ADMIN && !isMe
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  class: "small-btn",
+                  on: {
+                    click: () => {
+                      if (removeSlot.firstChild) return replace(removeSlot);
+                      const name = names.nickname(id) ?? names.fingerprintOf(id);
+                      const result = h("p", { role: "status" });
+                      const yes = h("button", { type: "button", class: "danger" }, `Remove ${name}`);
+                      yes.addEventListener("click", async () => {
+                        yes.disabled = true;
+                        result.textContent = "Removing and changing the room key…";
+                        try {
+                          await controller.removeMember(id);
+                          replace(removeSlot);
+                          ctx.announce(`Removed ${name}.`);
+                        } catch (error) {
+                          result.textContent = `Could not remove them: ${(error as Error).message}`;
+                          yes.disabled = false;
+                        }
+                      });
+                      replace(
+                        removeSlot,
+                        h(
+                          "div",
+                          { class: "confirm-box", role: "group", aria: { label: "Confirm removing this member" } },
+                          h(
+                            "p",
+                            null,
+                            "They will be taken out of the room and the room's key changed, so they cannot read anything said from now on. They keep whatever they have already seen. You can add them again later.",
+                          ),
+                          h("p", { class: "row" }, yes, h("button", { type: "button", on: { click: () => replace(removeSlot) } }, "Cancel")),
+                          result,
+                        ),
+                      );
+                      yes.focus();
+                    },
+                  },
+                },
+                "Remove",
+              )
+            : null;
         return h(
           "li",
           null,
@@ -715,10 +830,12 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
             h("span", { class: `tag${role === Role.ADMIN ? "" : " member"}` }, roleName(role)),
             isMe ? null : editButton,
             promoteButton,
+            removeButton,
           ),
           identityDetails(ctx, id),
           editorSlot,
           adminSlot,
+          removeSlot,
         );
       }),
     );
