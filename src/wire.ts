@@ -206,6 +206,34 @@ export function parseBundle(bytes: Uint8Array): Bundle | null {
   };
 }
 
+export const JOIN_REQUEST_BYTES = 228;
+const TYPE_JOIN_REQUEST = 0x05;
+
+/** A join request, SPEC.md §6.5: a key asking to be added, signed by that key. */
+export interface JoinRequestFields {
+  roomId: Bytes;
+  bundle: Bundle;
+  createdAt: number;
+  /** Bytes 0–163, the part covered by `sig`. */
+  signed: Bytes;
+  sig: Bytes;
+  bytes: Bytes;
+}
+
+export function parseJoinRequest(bytes: Uint8Array): JoinRequestFields | null {
+  if (bytes.length !== JOIN_REQUEST_BYTES || bytes[0] !== VERSION || bytes[1] !== TYPE_JOIN_REQUEST) return null;
+  const bundle = parseBundle(bytes.subarray(18, 156));
+  if (!bundle) return null;
+  return {
+    roomId: bytes.slice(2, 18),
+    bundle,
+    createdAt: Number(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(156)),
+    signed: bytes.slice(0, 164),
+    sig: bytes.slice(164),
+    bytes: bytes.slice(),
+  };
+}
+
 /** The addressing fields of a wrap record, SPEC.md §5.3. The wrapped key is not exposed. */
 export interface Wrap {
   recipient: Bytes;

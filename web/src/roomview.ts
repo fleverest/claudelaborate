@@ -7,7 +7,8 @@ import { agentInvite, roomLink } from "./links.js";
 import { type BundleInfo, describeBundle } from "./names.js";
 import { arrange, describeMembership, describeRejection, type MessageItem, type NoKeyRun, roleName, type TimelineItem } from "./timeline.js";
 import { avatar, colourIndex, dayLabel, icon, initials, personInitials, roomDisplayName } from "./ui.js";
-import { identityDetails, nicknameEditor, ownKeyCard } from "./widgets.js";
+import { askToJoinPanel, joinRequestsSection } from "./joinrequests.js";
+import { identityDetails, nicknameEditor } from "./widgets.js";
 
 const PHASE_TEXT: Record<string, string> = {
   starting: "Opening…",
@@ -258,7 +259,19 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     field("Their key (paste what they sent you)", bundleInput, "The 184-character key their app shows under “My key”."),
     h("button", { type: "submit", class: "primary" }, "Check key"),
   );
-  replace(addSection, h("section", { class: "dialog-section" }, checkForm, checkResult));
+  // Pending requests to join come first: for most people that is how they arrive.
+  const requestsSlot = h("div");
+  replace(addSection, requestsSlot, h("section", { class: "dialog-section" }, checkForm, checkResult));
+  const requestKey = (): string => (controller.isAdmin ? controller.joinRequests.map((r) => r.id).join(",") : "");
+  let shownRequests = "";
+  function renderRequests(): void {
+    const key = requestKey();
+    const count = controller.isAdmin ? controller.joinRequests.length : 0;
+    tabs.add.button.textContent = count > 0 ? `Add someone (${count})` : "Add someone";
+    if (key === shownRequests) return;
+    shownRequests = key;
+    replace(requestsSlot, controller.isAdmin ? joinRequestsSection(ctx, controller, (message) => ctx.announce(message)) : null);
+  }
 
   async function checkBundle(): Promise<void> {
     pending = null;
@@ -402,6 +415,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     renderStatus();
     renderTimeline();
     renderMembers();
+    renderRequests();
     refreshSend();
     messageInput.disabled = controller.phase !== "ready";
     composerWrap.hidden = controller.phase === "waiting" || controller.phase === "locked";
@@ -421,10 +435,21 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
   let statusKey = "";
   function renderStatus(): void {
     // Re-render only when something shown changes, so selections and focus inside survive.
-    const key = [controller.phase, controller.waitingReason, controller.nextAttemptAt, controller.error?.code, controller.justJoined, controller.addedBy, controller.rekeyPending, nickVersion].join("|");
+    const key = [controller.phase, controller.waitingReason, controller.nextAttemptAt, controller.requested?.at, requestKey(), controller.error?.code, controller.justJoined, controller.addedBy, controller.rekeyPending, nickVersion].join("|");
     if (key === statusKey) return;
     statusKey = key;
     const parts: (HTMLElement | null)[] = [];
+    const waitingToJoin = controller.phase === "ready" && controller.isAdmin ? controller.joinRequests.length : 0;
+    if (waitingToJoin > 0) {
+      parts.push(
+        h(
+          "p",
+          { class: "notice" },
+          `${waitingToJoin} ${waitingToJoin === 1 ? "person has" : "people have"} asked to join. `,
+          h("button", { type: "button", class: "small-btn", on: { click: () => openInfo("add") } }, "Review"),
+        ),
+      );
+    }
     switch (controller.phase) {
       case "waiting": {
         const retry = h("button", { type: "button", on: { click: () => void controller.retry() } }, "Check now");
@@ -436,12 +461,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
             controller.waitingReason === "no_room"
               ? h("p", { class: "warn" }, "The server says this room does not exist yet. Check the link with whoever sent it. This page keeps checking.")
               : null,
-            h(
-              "p",
-              null,
-              "Send your key below to an admin of this room and ask them to add you. Keep this page open: it checks every 15 seconds and lets you in as soon as you have been added. You can also come back to the link later.",
-            ),
-            ownKeyCard(ctx),
+            controller.waitingReason === "no_room" ? null : askToJoinPanel(ctx, controller),
             h("p", { class: "row" }, retry, h("span", { class: "hint" }, controller.nextAttemptAt ? `Next check at ${formatTime(controller.nextAttemptAt)}.` : "")),
           ),
         );

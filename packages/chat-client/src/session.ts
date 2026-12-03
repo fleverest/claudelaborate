@@ -50,6 +50,8 @@ import {
   sealMessage,
   signAuthResponse,
   unwrapRoomKey,
+  fingerprint,
+  verifyJoinRequest,
   verifyKeyBundle,
   withoutRaw,
   wrapContext,
@@ -163,6 +165,22 @@ export interface SessionEvents {
   state: SessionState;
   /** Non-fatal problems (bad bundle, server error frames) and the fatal error that stopped the session. */
   error: SessionError;
+  /** Admins only: someone asked to join (already verified). */
+  joinRequest: JoinRequestInfo;
+  /** Admins only: a request was approved, dismissed or replaced. `id` is the requester's identity string. */
+  joinRequestClosed: { id: string };
+}
+
+/** A pending request to join, verified: signed by the key it names, for this room. */
+export interface JoinRequestInfo {
+  /** The requester's identity string. */
+  id: string;
+  /** What the requester should have told you, to compare before approving. */
+  fingerprint: string;
+  /** The requester's key bundle, to approve with `addMember`. */
+  bundle: Uint8Array;
+  /** When the requester's client made it (its own clock). */
+  createdAt: number;
 }
 
 export interface SessionOptions {
@@ -259,7 +277,7 @@ const FATAL: ReadonlySet<string> = new Set(["invalid_log", "log_fork", "log_inco
 
 const num = (value: unknown): number | null => (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : null);
 
-function decodeRoomId(roomId: Uint8Array | string): Bytes {
+export function decodeRoomId(roomId: Uint8Array | string): Bytes {
   const bytes = typeof roomId === "string" ? fromB64u(roomId) : new Uint8Array(roomId);
   if (bytes.length !== 16) throw new SessionError("bad_argument", "a room ID is 16 bytes");
   return bytes;
@@ -377,6 +395,8 @@ export class RoomSession {
     key: new Set(),
     state: new Set(),
     error: new Set(),
+    joinRequest: new Set(),
+    joinRequestClosed: new Set(),
   };
 
   private readonly allowUnpinnedJoin: boolean;
@@ -638,6 +658,53 @@ export class RoomSession {
    *
    * @param member the member's identity string (`b64u(ed25519_pub)`) or raw 32-byte public key
    */
+  /**
+   * Admins only: the pending requests to join, oldest first. Each is checked
+   * (signed by the key it names, for this room) and anything that fails is
+   * left out. A request proves only that its key asked: approve one only for
+   * a fingerprint someone gave you directly.
+   */
+  async joinRequests(): Promise<JoinRequestInfo[]> {
+    await this.ensureReady();
+    const frame = (await this.request({ t: "requests" }, async (reply) => {
+      if (reply.t === "requests") return reply;
+      throw this.serverError(reply);
+    })) as Frame;
+    const list = Array.isArray(frame.requests) ? frame.requests : [];
+    const out: JoinRequestInfo[] = [];
+    for (const item of list) {
+      const info = await this.verifyRequest(item);
+      if (info) out.push(info);
+    }
+    return out;
+  }
+
+  /** Admins only: approves a request, i.e. adds the key it names (same as `addMember` with its bundle). */
+  approveRequest(request: JoinRequestInfo, options: Omit<AddMemberOptions, "expectedId"> = {}) {
+    return this.addMember(request.bundle, { ...options, expectedId: request.id });
+  }
+
+  /** Admins only: drops a pending request without adding the key. */
+  async dismissRequest(member: string | Uint8Array): Promise<void> {
+    await this.ensureReady();
+    const pub = typeof member === "string" ? fromB64u(member) : member;
+    await this.request({ t: "dismiss", pub: b64u(pub) }, async (reply) => {
+      if (reply.t === "dismissed") return;
+      throw this.serverError(reply);
+    });
+  }
+
+  private async verifyRequest(value: unknown): Promise<JoinRequestInfo | null> {
+    try {
+      if (typeof value !== "string") throw new CryptoError("malformed", "request is not a string");
+      const request = await verifyJoinRequest(fromB64u(value), this.roomId);
+      return { id: b64u(request.pub), fingerprint: await fingerprint(request.pub), bundle: request.bundle.bytes, createdAt: request.createdAt };
+    } catch (error) {
+      this.emit("error", new SessionError("bad_request", `a join request did not verify: ${(error as Error).message}`));
+      return null;
+    }
+  }
+
   async makeAdmin(member: string | Uint8Array): Promise<AppendResult & { member: string }> {
     let subject: Uint8Array;
     try {
@@ -1208,6 +1275,8 @@ export class RoomSession {
         return this.onSynced(frame);
       case "ack":
       case "appended":
+      case "requests":
+      case "dismissed":
       case "error": {
         const cid = typeof frame.cid === "string" ? frame.cid : null;
         const pending = cid ? this.pending.get(cid) : undefined;
@@ -1226,6 +1295,14 @@ export class RoomSession {
         }
         return;
       }
+      case "join_request": {
+        const info = await this.verifyRequest(frame.request);
+        if (info) this.emit("joinRequest", info);
+        return;
+      }
+      case "request_closed":
+        if (typeof frame.pub === "string") this.emit("joinRequestClosed", { id: frame.pub });
+        return;
       case "pong":
       case "challenge":
       case "ready":

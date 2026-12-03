@@ -53,6 +53,7 @@ Platforms disagree on exactly these cases. A signature that one member's client 
 | `0x02` | Key bundle (§3) |
 | `0x03` | Membership log entry (§6.1) |
 | `0x04` | Auth response (§7) |
+| `0x05` | Join request (§6.5) |
 
 A parser MUST reject a structure whose version or type is not the expected value, and MUST reject trailing bytes on fixed-length structures.
 
@@ -258,6 +259,33 @@ The log proves the room is internally consistent. It does not prove who the keys
 
 The signer of an `ADD` entry MAY upload extra wrap records addressed to the new member with `key_epoch` lower than the new epoch. The new member verifies each against the `key_commit` of the entry that introduced that epoch. Without these, the new member can fetch old ciphertext but cannot read it.
 
+### 6.5 Join requests
+
+A key that is not a member can ask to be added. The request goes to the room's admins, who approve it by appending an `ADD` entry for that key as usual. This replaces handing an admin a key bundle by hand; that still works.
+
+Join request, 228 bytes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | `version` = `0x01` |
+| 1 | 1 | `type` = `0x05` |
+| 2 | 16 | `room_id` |
+| 18 | 138 | the requester's key bundle (§3) |
+| 156 | 8 | `created_at` |
+| 164 | 64 | `sig` by the bundle's `ed25519_pub` over bytes 0–163 |
+
+The flow:
+
+1. The requester sends the request on a new socket instead of `auth` (§8.2). The server checks it (§8.5), stores it, and pushes it to the room's connected admins.
+2. The requester tells an admin its fingerprint (§12) over some other channel.
+3. An admin's client verifies each request before showing it: the bundle's own signature, the request's signature by that same key, and that `room_id` is this room. It shows the fingerprint and when the request was made.
+4. The admin approves a request only if its fingerprint is exactly the one the requester gave them. Approving is an `ADD` entry carrying the request's bundle (§6.2).
+5. The requester connects as usual; once added, it is admitted.
+
+A request proves only that its key asked to join this room. Anyone with the room link can make one, and a server can show admins requests that nobody they know made, or withhold real ones. It cannot forge a request for a key it does not hold, or move one to another room. Clients MUST NOT show a request that fails verification, and SHOULD NOT let an admin approve one without comparing the fingerprint. A request carries no name: a self-chosen name next to an approve button is what an impersonator would want.
+
+The server keeps at most one request per key (a new one replaces the old), at most 50 per room, and drops them after 7 days, when the key is added, or when an admin dismisses them. Only admins are shown requests.
+
 ## 7. Authentication
 
 Authentication proves possession of an Ed25519 private key. The server issues a 32-byte random nonce; the client signs an auth response.
@@ -300,6 +328,11 @@ The handshake runs in-band on the WebSocket (§8.1). A socket gets one `auth` at
 | `appended` | `cid`, `seq`, `hash` | The `append` with this `cid` was accepted. `hash` is the hash of the entry. |
 | `synced` | `log_head`, `msg_head`, `msg_through`, `more`, `sync` | End of a `sync` replay. `msg_through` is the `seq` of the last message replayed, or the request's `msg_after` if none was; the next page starts after it. `more` is true if messages remain. |
 | `error` | `code`, `message`, `cid` (if replying to a `send` or `append`) | See §8.3 and §8.4. A frame the server cannot read gets `bad_frame`. |
+| `requested` | — | The join request was stored (§6.5). The server then closes the socket with `1000`. |
+| `join_request` | `request` | Admins only: someone asked to join. |
+| `request_closed` | `pub` | Admins only: that key's request was approved, dismissed or replaced. |
+| `requests` | `requests`, `cid` | Reply to `requests`: the pending join requests, oldest first. |
+| `dismissed` | `pub`, `cid` | Reply to `dismiss`. |
 | `pong` | — | Reply to `ping`. |
 
 ### 8.2 Client to server
@@ -310,9 +343,12 @@ The handshake runs in-band on the WebSocket (§8.1). A socket gets one `auth` at
 | `sync` | `id`, `log_after`, `msg_after`, `limit` | `id` is a client-chosen string of at most 32 characters; the server copies it into the `sync` field of every frame of the replay and of the closing `synced`, which is how a client tells replayed history from a live push. Replay all log entries with `seq` above `log_after` (all entries if absent), then up to `limit` messages above `msg_after` (default 0, 200 messages, maximum 1000; a `limit` of 0 replays the log only), then `synced`. |
 | `send` | `cid`, `env` | Submit an envelope. `cid` is a client-chosen string of at most 32 characters, echoed in `ack` or `error`. |
 | `append` | `cid`, `entry`, `wraps`, `bundle` | Append a log entry with its wrap records and, for `GENESIS` and `ADD`, the subject's key bundle (§8.4). |
+| `request` | `request` | Instead of `auth`, on an unauthenticated socket: leave a join request (§6.5). |
+| `requests` | `cid` | Admins only: list the pending join requests. |
+| `dismiss` | `cid`, `pub` | Admins only: drop that key's join request without adding it. |
 | `ping` | — | Exactly `{"t":"ping"}`; the server replies exactly `{"t":"pong"}`. |
 
-- Before `ready`, the server accepts only `auth`.
+- Before `ready`, the server accepts only `auth`, or one `request`.
 - After `ready`, the server pushes every new `log` and `msg` frame in sequence order. The sender of a message receives `ack` on the sending socket and `msg` on its other sockets; the same holds for `appended` and `log`.
 - A socket that has not completed `auth` is never sent room data.
 - When a connected member is removed, the server sends the `log` frame for the removal and closes the socket with `4403`.
@@ -338,6 +374,10 @@ The server stores an envelope only if all of these hold. It replies with `error`
 On `stale_epoch`, `stale_log` or `rekey_required` the client syncs the log, rekeys if needed, re-encrypts, and retries. On `rate_limited` it waits and retries.
 
 **Limits.** Each authenticated socket has a budget of 60 units, refilled at 5 per second; a `send` costs 1, a `sync` 2 and an `append` 5. A frame the budget cannot cover gets `rate_limited`, and a socket that sends 30 such frames in a row is closed with `4429`. A room accepts at most 64 sockets that have not yet authenticated and 2,000 in all, and at most 120 upgrades a minute from one address; beyond that the upgrade is refused with HTTP `429`. Requests to `/room/*` are also limited to 300 a minute per address before they reach any room.
+
+### 8.5 Server checks on `request`
+
+The server stores a join request only if it is 228 bytes, names this room, its bundle and its own signature both verify under the bundle's key, `created_at` is within 10 minutes of the server's clock, the room exists, and the key is not already a member. Otherwise it replies with `error`: `bad_request`, `bad_signature`, `clock_skew`, `already_member` or `too_many_requests`; for a room that does not exist it closes with `4404`. Either way the socket is then closed. The server's checks keep junk out; clients verify every request themselves.
 
 Close codes: `4401` authentication failed, `4403` not a member, `4404` no such room, `4408` authentication timeout, `4410` room from an earlier protocol version, `4429` rate limited.
 
@@ -411,6 +451,12 @@ CREATE TABLE wraps (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX wraps_by_recipient ON wraps (recipient, key_epoch);
 
+CREATE TABLE join_requests (                  -- pending requests to be added, one per key
+  pub         BLOB    PRIMARY KEY,
+  request     BLOB    NOT NULL,             -- 228 bytes, as signed
+  received_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE messages (
   seq         INTEGER PRIMARY KEY AUTOINCREMENT,
   msg_id      BLOB    NOT NULL UNIQUE,       -- 16 bytes
@@ -460,6 +506,7 @@ The server keeps nothing outside the room databases: there is no directory of id
 - Show a new member a truncated log, or a new device a fork, where it has no earlier state to compare. A room reference (§6.3) rules out a wholly fabricated room, but not a truncated or forked continuation of the real one.
 - Fork a member off at the head: hide a `REMOVE` from one member and acknowledge that member's own later entries itself. The forked member's next rotation then wraps the new key for the removed member, and goes on doing so until the member is shown the real log, which it then refuses as a fork. Every message names its sender's log head (§4.4), so the fork is exposed by the first message that crosses between the branches: the forked member is told its log is suspect, and the others see a message naming a head they do not have. A server that keeps the branches fully apart avoids this, at the price that the forked member hears from nobody real.
 - Keep a message that was sealed on the old epoch while a removal was in flight. An honest server rejects it and the client sends it again on the new epoch, but a dishonest one can hand the first copy to the removed member.
+- Show admins join requests that nobody they know made, or withhold real ones (§6.5). It cannot forge a request for a key it does not hold.
 - Withhold a member's key bundle, which stops others from wrapping keys for that member and therefore from rotating at all, including to remove someone. It cannot forge one or substitute another: the entry that added the member commits to the bundle.
 - Delete anything it stores.
 

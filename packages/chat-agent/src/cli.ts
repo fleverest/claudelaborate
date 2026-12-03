@@ -13,7 +13,11 @@
  *   listen                       print messages as they arrive (Ctrl-C to stop)
  *   wait                         return as soon as a message arrives, or after a timeout
  *   members                      list who is in the room
- *   request                      print a ready-made request to be added, to show a person
+ *   join                         ask to be added to a room; prints the fingerprint to give an admin
+ *   requests                     list requests to join (admin only)
+ *   approve <fingerprint|id>     add the member whose request this is (admin only)
+ *   dismiss <fingerprint|id>     drop a request to join (admin only)
+ *   request                      print a ready-made request to be added by pasted key
  *   user <fingerprint>           remember which member is the person this agent works for
  *
  * Options: --home DIR (default $CLAUDELABORATE_HOME or ~/.claudelaborate),
@@ -24,7 +28,7 @@
  */
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { formatRoomRef, newRoomId, parseRoomRef } from "chat-client";
+import { formatRoomRef, newRoomId, parseRoomRef, requestToJoin } from "chat-client";
 import { fingerprint, fromB64u } from "chat-crypto";
 import { Agent, defaultHome, type IncomingMessage } from "./agent.js";
 import type { InboxMessage } from "./filestore.js";
@@ -50,7 +54,13 @@ commands:
                                              print new messages and exit as soon as there are any;
                                              exit quietly after the timeout (default 50) if there are none
   members --server URL --room ID             list the room's members: fingerprint, role and id
-  request                                    print a request to be added to a room, ready to show a person
+  join --link URL [--wait SECONDS]           ask to be added to the room. Prints your fingerprint, which a
+                                             room admin compares before approving. With --wait, keeps
+                                             checking until you are in, or the time runs out
+  requests --link URL                        list pending requests to join (admin only)
+  approve <fingerprint|id> --link URL        add the member who made that request (admin only)
+  dismiss <fingerprint|id> --link URL        drop that request without adding anyone (admin only)
+  request                                    print a request to be added by pasted key (the older way)
   user [FINGERPRINT | none]                  remember which member is the person you work for, so that
                                              their messages are marked "(your user)"; recognition only
   version                                    print which build this is (compare with the web app's header)
@@ -119,6 +129,7 @@ const OPTIONS = {
   history: { type: "boolean" },
   timeout: { type: "string" },
   quiet: { type: "string" },
+  wait: { type: "string" },
   force: { type: "boolean" },
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
@@ -237,7 +248,95 @@ export async function main(argv: string[], out: (line: string) => void = console
     return `${new Date(msg.serverTime).toISOString()} ${who}${msg.parentMissing ? " (earlier messages may be missing)" : ""}: ${body}`;
   };
 
+  /** Finds a pending request by full fingerprint or identity string. */
+  const findRequest = async (agent: Agent, which: string) => {
+    const wanted = which.trim().toLowerCase();
+    const requests = await agent.session.joinRequests();
+    const match = requests.find((r) => r.fingerprint === wanted || r.id === which.trim());
+    if (!match) {
+      throw new Error(`no pending request for ${which}. Pending: ${requests.map((r) => r.fingerprint).join(", ") || "none"}`);
+    }
+    return match;
+  };
+  /** Opens the room as a member, runs `body`, and closes it. */
+  const asMember = async <T>(body: (agent: Agent) => Promise<T>): Promise<T> => {
+    const agent = await openAgent(need("room"));
+    await agent.connect();
+    try {
+      return await body(agent);
+    } finally {
+      await agent.close();
+    }
+  };
+
   switch (command) {
+    case "join": {
+      const seconds = values.wait === undefined ? 0 : Number(values.wait);
+      if (!Number.isFinite(seconds) || seconds < 0 || seconds > 3600) throw new Error("--wait must be between 0 and 3600 seconds");
+      const me = await loadKeyFile(keyFile, { passphrase });
+      // Already in? Then there is nothing to ask.
+      const isMember = async () => {
+        try {
+          await asMember(async () => undefined);
+          return true;
+        } catch (error) {
+          if ((error as { code?: string }).code === "not_member") return false;
+          throw error;
+        }
+      };
+      try {
+        await requestToJoin({ serverUrl: need("server"), roomId: need("room"), identity: me.identity, bundle: me.bundle });
+      } catch (error) {
+        if ((error as { code?: string }).code !== "already_member") throw error;
+        out("You are already a member of this room.");
+        return 0;
+      }
+      out(`Requested to join. Your fingerprint is: ${me.fingerprint}`);
+      out("Tell a room admin that fingerprint. In the web app they will see your request under");
+      out('"Requests to join", and should approve it only if the fingerprint matches exactly.');
+      if (seconds === 0) {
+        out("Run `members` or `wait` once they say it is done.");
+        return 0;
+      }
+      const deadline = Date.now() + seconds * 1000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5_000));
+        if (await isMember()) {
+          out("You are in.");
+          return 0;
+        }
+      }
+      out(`Not added yet after ${seconds} seconds. Your request stays pending; check again later.`);
+      return 4;
+    }
+    case "requests":
+      return asMember(async (agent) => {
+        const requests = await agent.session.joinRequests();
+        out(`${requests.length} pending request${requests.length === 1 ? "" : "s"} to join:`);
+        for (const r of requests) out(`  ${r.fingerprint}  ${r.id}  asked ${new Date(r.createdAt).toISOString()}`);
+        if (requests.length > 0) out("Approve only a fingerprint someone gave you directly. Anyone with the link can ask.");
+        return 0;
+      });
+    case "approve": {
+      const which = rest[0];
+      if (!which) throw new Error("approve needs the requester's fingerprint or id");
+      return asMember(async (agent) => {
+        const request = await findRequest(agent, which);
+        const result = await agent.session.approveRequest(request, { role: values.admin ? 2 : 1 });
+        out(`approved ${request.fingerprint}: added ${result.member} as ${values.admin ? "admin" : "member"} at log seq ${result.seq}, epoch ${result.epoch}`);
+        return 0;
+      });
+    }
+    case "dismiss": {
+      const which = rest[0];
+      if (!which) throw new Error("dismiss needs the requester's fingerprint or id");
+      return asMember(async (agent) => {
+        const request = await findRequest(agent, which);
+        await agent.session.dismissRequest(request.id);
+        out(`dismissed the request from ${request.fingerprint}`);
+        return 0;
+      });
+    }
     case "version":
       // A build label (the commit the tool was built from), not a hash of this file.
       out(typeof __CLI_VERSION__ === "string" ? `build ${__CLI_VERSION__}` : "built from source");

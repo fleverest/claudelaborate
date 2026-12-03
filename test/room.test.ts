@@ -98,7 +98,7 @@ describe("schema", () => {
     expect(await tables(room)).toEqual([]);
 
     expect((await login(room, alice)).reply.t).toBe("ready");
-    expect(await tables(room)).toEqual(["bundles", "log", "members", "messages", "meta", "wraps"]);
+    expect(await tables(room)).toEqual(["bundles", "join_requests", "log", "members", "messages", "meta", "wraps"]);
   });
 });
 
@@ -1025,5 +1025,127 @@ describe("limits and hardening", () => {
     for (let i = 0; i < 64; i++) await open(room);
     const response = await exports.default.fetch(`https://${HOST}/room/${room.id}/ws`, { headers: { Upgrade: "websocket" } });
     expect(response.status).toBe(429);
+  });
+});
+
+describe("join requests", () => {
+  /** A join request (SPEC §6.5), built independently of the client packages. */
+  async function joinRequest(room: RoomRef, who: Identity, createdAt = Date.now()): Promise<Uint8Array> {
+    const at = new Uint8Array(8);
+    new DataView(at.buffer).setBigUint64(0, BigInt(createdAt));
+    const body = cat(Uint8Array.of(1, 5), room.bytes, who.bundle, at);
+    return cat(body, await who.sign(body));
+  }
+  /** Opens a socket and sends a join request instead of authenticating. */
+  async function request(room: RoomRef, bytes: Uint8Array): Promise<Frame[]> {
+    const { client } = await open(room);
+    client.post({ t: "request", request: b64(bytes) });
+    const frames: Frame[] = [];
+    for (;;) {
+      const frame = await client.next();
+      frames.push(frame);
+      if (frame.t === "close") return frames;
+    }
+  }
+  const listRequests = async (client: Client): Promise<string[]> => {
+    client.post({ t: "requests" });
+    const reply = await client.next();
+    expect(reply.t).toBe("requests");
+    return reply.requests;
+  };
+
+  it("stores a request from a non-member, lists it to admins, and pushes it to connected admins", async () => {
+    const fx = await roomWith(1);
+    const carol = await newIdentity();
+    const bytes = await joinRequest(fx.room, carol);
+    expect(await request(fx.room, bytes)).toEqual([{ t: "requested" }, CLOSED(1000)]);
+    expect(await fx.clients[0].next()).toEqual({ t: "join_request", request: b64(bytes) });
+    expect(await listRequests(fx.clients[0])).toEqual([b64(bytes)]);
+    // Requesting does not let the key in.
+    expect((await login(fx.room, carol)).reply).toEqual(CLOSED(4403));
+  });
+
+  it("keeps one request per key: asking again replaces it", async () => {
+    const fx = await roomWith(1);
+    const carol = await newIdentity();
+    await request(fx.room, await joinRequest(fx.room, carol, Date.now() - 1000));
+    const second = await joinRequest(fx.room, carol);
+    await request(fx.room, second);
+    // The admin's socket was pushed both; the stored list holds only the newer one.
+    await fx.clients[0].next();
+    await fx.clients[0].next();
+    expect(await listRequests(fx.clients[0])).toEqual([b64(second)]);
+  });
+
+  it("settles the request when the key is added, and tells the admins", async () => {
+    const fx = await roomWith(1);
+    const carol = await newIdentity();
+    await request(fx.room, await joinRequest(fx.room, carol));
+    await fx.clients[0].next(); // the push
+    const { entry, wraps, bundle } = await fx.chain.build(OP.ADD, fx.people[0], { subject: carol, role: 1 });
+    expect(await fx.clients[0].append(entry, wraps, bundle)).toMatchObject({ t: "appended" });
+    expect(await fx.clients[0].next()).toEqual({ t: "request_closed", pub: carol.id });
+    expect(await listRequests(fx.clients[0])).toEqual([]);
+  });
+
+  it("lets an admin dismiss a request, and only an admin", async () => {
+    const fx = await roomWith(2); // alice admin, bob member
+    const carol = await newIdentity();
+    await request(fx.room, await joinRequest(fx.room, carol));
+    await fx.clients[0].next();
+    fx.clients[1].post({ t: "requests" });
+    expect(await fx.clients[1].next()).toMatchObject({ t: "error", code: "not_admin" });
+    fx.clients[1].post({ t: "dismiss", pub: carol.id });
+    expect(await fx.clients[1].next()).toMatchObject({ t: "error", code: "not_admin" });
+    fx.clients[0].post({ t: "dismiss", pub: carol.id });
+    const replies = [await fx.clients[0].next(), await fx.clients[0].next()];
+    expect(replies).toContainEqual({ t: "dismissed", pub: carol.id });
+    expect(await listRequests(fx.clients[0])).toEqual([]);
+    // Non-admins are never shown requests.
+    expect(fx.clients[1].received.some((frame) => frame.t === "join_request")).toBe(false);
+  });
+
+  it.each([
+    ["for another room", async (fx: Fixture, who: Identity) => joinRequest(newRoom(), who), "bad_request"],
+    [
+      "signed by a key other than the bundle's",
+      async (fx: Fixture, who: Identity) => {
+        const good = await joinRequest(fx.room, who);
+        const mallory = await newIdentity();
+        return cat(good.slice(0, 164), await mallory.sign(good.slice(0, 164)));
+      },
+      "bad_signature",
+    ],
+    [
+      "altered after signing",
+      async (fx: Fixture, who: Identity) => {
+        const bytes = await joinRequest(fx.room, who);
+        bytes[100] ^= 1;
+        return bytes;
+      },
+      "bad_signature",
+    ],
+    ["dated an hour ago", async (fx: Fixture, who: Identity) => joinRequest(fx.room, who, Date.now() - 3_600_000), "clock_skew"],
+    ["of the wrong length", async (fx: Fixture, who: Identity) => (await joinRequest(fx.room, who)).slice(0, 227), "bad_request"],
+  ])("refuses a request %s", async (_label, build, code) => {
+    const fx = await roomWith(1);
+    const carol = await newIdentity();
+    const frames = await request(fx.room, await build(fx, carol));
+    expect(frames[0]).toMatchObject({ t: "error", code });
+    expect(await listRequests(fx.clients[0])).toEqual([]);
+  });
+
+  it("refuses a request from a member, and one for a room that does not exist, storing nothing", async () => {
+    const fx = await roomWith(2);
+    expect((await request(fx.room, await joinRequest(fx.room, fx.people[1])))[0]).toMatchObject({ code: "already_member" });
+    const nowhere = newRoom();
+    expect(await request(nowhere, await joinRequest(nowhere, await newIdentity()))).toEqual([CLOSED(4404)]);
+    expect(await tables(nowhere)).toEqual([]);
+  });
+
+  it("caps the number of pending requests", async () => {
+    const fx = await roomWith(1);
+    for (let i = 0; i < 50; i++) await request(fx.room, await joinRequest(fx.room, await newIdentity()));
+    expect((await request(fx.room, await joinRequest(fx.room, await newIdentity())))[0]).toMatchObject({ code: "too_many_requests" });
   });
 });

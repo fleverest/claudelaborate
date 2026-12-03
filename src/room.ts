@@ -7,11 +7,13 @@ import {
   type Bytes,
   type Entry,
   ENTRY_BYTES,
+  JOIN_REQUEST_BYTES,
   equal,
   MAX_ENVELOPE_BYTES,
   Op,
   parseBundle,
   parseEntry,
+  parseJoinRequest,
   parseEnvelope,
   parseWrap,
   Role,
@@ -42,6 +44,9 @@ const RATE_BURST = 60;
 const RATE_PER_SECOND = 5;
 /** A socket that keeps sending while out of budget is closed after this many refused frames in a row. */
 const RATE_STRIKES = 30;
+/** Pending join requests a room keeps, and how long one stays. */
+const MAX_JOIN_REQUESTS = 50;
+const JOIN_REQUEST_TTL_MS = 7 * 24 * 60 * 60_000;
 export const AUTH_TIMEOUT_MS = 10_000;
 
 /** WebSocket close codes, SPEC.md §8.3. */
@@ -92,6 +97,10 @@ export function decodeRoomId(text: string): Bytes | null {
   const bytes = decodeBase64Url(text);
   return bytes && bytes.length === ROOM_ID_BYTES && encodeBase64Url(bytes) === text ? bytes : null;
 }
+
+/** A client's request id, echoed in the reply: a string of at most 32 characters, or absent. */
+const optionalCid = (frame: Record<string, unknown>): string | undefined =>
+  typeof frame.cid === "string" && frame.cid.length <= 32 ? frame.cid : undefined;
 
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
@@ -193,8 +202,12 @@ export class Room extends DurableObject<Env> {
 
   /** Whether this room's tables exist, i.e. whether some key has created the room. */
   private hasSchema(): boolean {
-    this.schemaReady ??=
-      this.sql.exec("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta'").toArray().length > 0;
+    if (this.schemaReady === null) {
+      this.schemaReady =
+        this.sql.exec("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'meta'").toArray().length > 0;
+      // A room created before a table was added gets it now; every statement is IF NOT EXISTS.
+      if (this.schemaReady) ensureSchema(this.sql);
+    }
     return this.schemaReady;
   }
 
@@ -245,7 +258,8 @@ export class Room extends DurableObject<Env> {
     }
 
     if (state.phase === "pending") {
-      // An unauthenticated socket may send one thing: a valid `auth`.
+      // An unauthenticated socket may send one thing: a valid `auth`, or a join request.
+      if (frame?.t === "request") return this.onJoinRequest(ws, state, frame);
       if (frame?.t !== "auth") return this.close(ws, Close.AUTH_FAILED, "authenticate first");
       return this.onAuth(ws, state, frame);
     }
@@ -261,6 +275,10 @@ export class Room extends DurableObject<Env> {
         return this.charge(ws, state, 2, undefined) ? this.onSync(ws, pub, frame) : undefined;
       case "append":
         return this.charge(ws, state, 5, frame.cid) ? this.onAppend(ws, pub, frame) : undefined;
+      case "requests":
+        return this.charge(ws, state, 2, frame.cid) ? this.onListRequests(ws, pub, frame) : undefined;
+      case "dismiss":
+        return this.charge(ws, state, 2, frame.cid) ? this.onDismiss(ws, pub, frame) : undefined;
       default:
         return this.error(ws, "bad_frame", "unknown frame type");
     }
@@ -328,6 +346,90 @@ export class Room extends DurableObject<Env> {
       log_hash: head ? encodeBase64Url(head.hash) : null,
       msg_head: this.msgHead(),
     });
+  }
+
+  // ---------------------------------------------------------- join requests
+
+  /**
+   * Stores a request to be added (SPEC.md §6.5). Needs no auth: the request is
+   * signed by the key it asks to add and names this room. The socket is closed
+   * afterwards; the requester connects normally once an admin has added it.
+   */
+  private async onJoinRequest(ws: WebSocket, state: SocketState & { phase: "pending" }, frame: Frame): Promise<void> {
+    if (state.nonce === null) return this.close(ws, Close.AUTH_FAILED, "one attempt per socket");
+    ws.serializeAttachment({ ...state, nonce: null } satisfies SocketState);
+    const fail = (code: string, message: string) => {
+      this.send(ws, { t: "error", code, message });
+      this.close(ws, 1000, code);
+    };
+    const bytes = field(frame.request, JOIN_REQUEST_BYTES);
+    const request = bytes && parseJoinRequest(bytes);
+    if (!request || !equal(request.roomId, decodeBase64Url(state.room)!)) return fail("bad_request", "not a join request for this room");
+    const pub = request.bundle.ed25519;
+    if (
+      !(await verifySigned(pub, request.bundle.sig, request.bundle.signed)) ||
+      !(await verifySigned(pub, request.sig, request.signed))
+    ) {
+      return fail("bad_signature", "the request or its bundle does not verify");
+    }
+    if (Math.abs(request.createdAt - Date.now()) > MAX_CLOCK_SKEW_MS) return fail("clock_skew", "created_at is too far from the server's clock");
+
+    // Synchronous from here.
+    if (!this.hasSchema() || this.logHead() === null) return this.close(ws, Close.NO_ROOM, "no such room");
+    if (this.roleOf(pub) !== Role.NONE) return fail("already_member", "this key is already a member");
+    this.pruneJoinRequests();
+    const pending = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM join_requests WHERE pub != ?", pub.buffer).one().n;
+    if (pending >= MAX_JOIN_REQUESTS) return fail("too_many_requests", "this room has too many pending requests");
+    this.sql.exec(
+      "INSERT OR REPLACE INTO join_requests (pub, request, received_at) VALUES (?, ?, ?)",
+      pub.buffer,
+      request.bytes.buffer,
+      Date.now(),
+    );
+    this.send(ws, { t: "requested" });
+    this.close(ws, 1000, "requested");
+    const pushed = JSON.stringify({ t: "join_request", request: encodeBase64Url(request.bytes) });
+    for (const admin of this.adminSockets()) this.sendRaw(admin, pushed);
+  }
+
+  /** Lists pending join requests to an admin. */
+  private onListRequests(ws: WebSocket, pub: Bytes, frame: Frame): void {
+    const cid = optionalCid(frame);
+    if (this.roleOf(pub) !== Role.ADMIN) return this.error(ws, "not_admin", "only admins see join requests", cid);
+    this.pruneJoinRequests();
+    const rows = this.sql
+      .exec<{ request: ArrayBuffer }>("SELECT request FROM join_requests ORDER BY received_at")
+      .toArray()
+      .map((row) => encodeBase64Url(new Uint8Array(row.request)));
+    this.send(ws, { t: "requests", requests: rows, ...(cid === undefined ? {} : { cid }) });
+  }
+
+  /** Drops a pending join request, at an admin's word. */
+  private onDismiss(ws: WebSocket, pub: Bytes, frame: Frame): void {
+    const cid = optionalCid(frame);
+    if (this.roleOf(pub) !== Role.ADMIN) return this.error(ws, "not_admin", "only admins dismiss join requests", cid);
+    const target = field(frame.pub, 32);
+    if (!target) return this.error(ws, "bad_frame", "pub must be a 32-byte key", cid);
+    this.closeJoinRequest(target);
+    this.send(ws, { t: "dismissed", pub: encodeBase64Url(target), ...(cid === undefined ? {} : { cid }) });
+  }
+
+  /** Removes a key's request, if any, and tells the admins it is gone. */
+  private closeJoinRequest(pub: Bytes): void {
+    const had = this.sql.exec("DELETE FROM join_requests WHERE pub = ? RETURNING pub", pub.buffer).toArray().length > 0;
+    if (!had) return;
+    const closed = JSON.stringify({ t: "request_closed", pub: encodeBase64Url(pub) });
+    for (const admin of this.adminSockets()) this.sendRaw(admin, closed);
+  }
+
+  private pruneJoinRequests(): void {
+    this.sql.exec("DELETE FROM join_requests WHERE received_at < ?", Date.now() - JOIN_REQUEST_TTL_MS);
+  }
+
+  private adminSockets(): WebSocket[] {
+    return this.readySockets()
+      .filter((socket) => this.roleOf(decodeBase64Url(socket.pub)!) === Role.ADMIN)
+      .map((socket) => socket.ws);
   }
 
   /** Whether `pub` may use this room: a current member, or the creator before GENESIS exists. */
@@ -516,6 +618,7 @@ export class Room extends DurableObject<Env> {
     }
 
     this.send(ws, { t: "appended", cid, seq: applied.seq, hash: encodeBase64Url(hash) });
+    if (entry.op === Op.ADD) this.closeJoinRequest(entry.subject);
     for (const other of this.readySockets()) {
       const otherPub = decodeBase64Url(other.pub)!;
       if (other.ws !== ws) this.send(other.ws, this.logFrame(applied.seq, entryBytes, otherPub));

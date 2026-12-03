@@ -35,6 +35,12 @@ CREATE TABLE IF NOT EXISTS wraps (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS wraps_by_recipient ON wraps (recipient, key_epoch);
 
+CREATE TABLE IF NOT EXISTS join_requests (  -- pending requests to be added, one per key
+  pub         BLOB    PRIMARY KEY,
+  request     BLOB    NOT NULL,           -- 228 bytes, as signed
+  received_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS messages (
   seq         INTEGER PRIMARY KEY AUTOINCREMENT,
   msg_id      BLOB    NOT NULL UNIQUE,

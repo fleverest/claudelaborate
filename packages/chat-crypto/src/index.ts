@@ -29,6 +29,7 @@ export {
   computeKeyCommit,
   deriveMessageKey,
 } from "./roomkey.js";
+export { type JoinRequest, JOIN_REQUEST_BYTES, TYPE_JOIN_REQUEST, buildJoinRequest, verifyJoinRequest } from "./joinrequest.js";
 export { type WrapRecord, type WrapItem, WRAP_BYTES, parseWrapRecord, wrapRoomKeys, unwrapRoomKey } from "./wrap.js";
 export {
   type Payload,

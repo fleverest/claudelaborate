@@ -1247,3 +1247,22 @@ dialog.dialog::backdrop {
     max-width: 85%;
   }
 }
+
+/* Join requests (joinrequests.ts) */
+.fingerprint-large {
+  font-size: 1.35rem;
+  letter-spacing: 0.04em;
+  margin: 0.25rem 0;
+  overflow-wrap: anywhere;
+}
+.ask-to-join {
+  margin-top: 0.75rem;
+}
+.requests {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.requests > li + li {
+  margin-top: 0.75rem;
+}
