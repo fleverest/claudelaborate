@@ -9,7 +9,7 @@
  * when asked). Once an admin has added the key, the next attempt succeeds and
  * the session syncs; nothing else is needed from the user.
  */
-import { RoomSession, type SessionError, type SocketFactory } from "chat-client";
+import { type JoinRequestInfo, requestToJoin, RoomSession, type SessionError, type SocketFactory } from "chat-client";
 import { Role } from "chat-crypto";
 import type { AppStore, StoredIdentity } from "./appstore.js";
 import {
@@ -64,6 +64,10 @@ const NETWORK_CODES = new Set(["disconnected", "timeout", "closed"]);
 export class RoomController {
   /** `b64u` hash of the room's GENESIS entry, once known; goes into the room link. */
   genesis: string | null = null;
+  /** Admins: pending requests to join, verified, oldest first. */
+  joinRequests: JoinRequestInfo[] = [];
+  /** Waiting to be added: when this browser asked to join, and the fingerprint it asked with. */
+  requested: { at: number; fingerprint: string } | null = null;
   private waitingChecks = 0;
   readonly room: string;
   phase: RoomPhase = "starting";
@@ -225,7 +229,9 @@ export class RoomController {
       }
       if (this.wasWaiting) this.justJoined = true;
       this.waitingReason = null;
+      this.requested = null;
       this.setPhase(session.state === "ready" ? "ready" : (session.state as RoomPhase));
+      void this.refreshJoinRequests();
     } catch (failure) {
       if (this.stopped || this.session !== session) return;
       const error = failure as SessionError;
@@ -301,6 +307,16 @@ export class RoomController {
         this.setPhase("failed");
       }
     });
+    session.on("joinRequest", (request) => {
+      if (!mine()) return;
+      this.joinRequests = [...this.joinRequests.filter((r) => r.id !== request.id), request];
+      this.changed();
+    });
+    session.on("joinRequestClosed", ({ id }) => {
+      if (!mine()) return;
+      this.joinRequests = this.joinRequests.filter((r) => r.id !== id);
+      this.changed();
+    });
     session.on("error", () => {
       // Non-fatal errors (a bad bundle, an unsolicited server error) are not
       // shown individually; fatal ones arrive through `state`.
@@ -336,6 +352,57 @@ export class RoomController {
   async addMember(bundle: Uint8Array, expectedId: string, role: number): Promise<void> {
     if (!this.session) throw new Error("not connected");
     await this.session.addMember(bundle, { expectedId, role });
+  }
+
+  /**
+   * Waiting to be added: leaves a request to join with the room's admins.
+   * Returns this identity's fingerprint, for the user to give an admin.
+   */
+  async requestToJoin(): Promise<string> {
+    const { stored } = this.options;
+    const result = await requestToJoin({
+      serverUrl: this.options.serverUrl,
+      roomId: this.genesis ? `${this.room}.${this.genesis}` : this.room,
+      identity: stored.identity,
+      bundle: stored.bundle,
+      socketFactory: this.options.socketFactory,
+    });
+    this.requested = { at: Date.now(), fingerprint: result.fingerprint };
+    this.changed();
+    // Check soon: an admin who is online may approve within seconds.
+    void this.retry();
+    return result.fingerprint;
+  }
+
+  /** Admins: reloads the pending requests to join. Quietly empty for anyone else. */
+  async refreshJoinRequests(): Promise<void> {
+    const session = this.session;
+    if (!session || this.phase !== "ready" || !this.isAdmin) {
+      if (this.joinRequests.length > 0) (this.joinRequests = []), this.changed();
+      return;
+    }
+    try {
+      this.joinRequests = await session.joinRequests();
+      this.changed();
+    } catch {
+      // Not an admin any more, or offline: the list is refreshed on the next connect.
+    }
+  }
+
+  /** Admins: approves a request, adding that key with `role`. */
+  async approveRequest(request: JoinRequestInfo, role: number): Promise<void> {
+    if (!this.session) throw new Error("not connected");
+    await this.session.approveRequest(request, { role });
+    this.joinRequests = this.joinRequests.filter((r) => r.id !== request.id);
+    this.changed();
+  }
+
+  /** Admins: drops a request without adding anyone. */
+  async dismissRequest(id: string): Promise<void> {
+    if (!this.session) throw new Error("not connected");
+    await this.session.dismissRequest(id);
+    this.joinRequests = this.joinRequests.filter((r) => r.id !== id);
+    this.changed();
   }
 
   /** Makes a member an admin. This identity stays an admin. */

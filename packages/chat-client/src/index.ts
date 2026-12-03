@@ -21,7 +21,9 @@ export {
   type AddMemberOptions,
   type EntryRequest,
   type AppendResult,
+  type JoinRequestInfo,
 } from "./session.js";
+export { requestToJoin, type RequestToJoinOptions } from "./join.js";
 export { SessionError, isSessionError, type SessionErrorCode } from "./errors.js";
 export { MemoryStore, type RoomStore, type PinnedHead, type MessageCursor } from "./store.js";
 export { defaultSocketFactory, type SocketLike, type SocketFactory } from "./socket.js";

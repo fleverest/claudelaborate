@@ -20,10 +20,10 @@ afterAll(async () => {
   await server?.stop();
 });
 
-const until = async <T>(check: () => T, what: string, ms = 10_000): Promise<NonNullable<T>> => {
+const until = async <T>(check: () => T | Promise<T>, what: string, ms = 10_000): Promise<NonNullable<T>> => {
   const deadline = Date.now() + ms;
   for (;;) {
-    const value = check();
+    const value = await check();
     if (value) return value as NonNullable<T>;
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
     await new Promise((r) => setTimeout(r, 20));
@@ -587,5 +587,63 @@ describe("send checks for messages the agent has not seen", () => {
     } finally {
       delete process.env.CLAUDELABORATE_LINK;
     }
+  });
+});
+
+describe("joining by request", () => {
+  const run = async (args: string[]) => {
+    const lines: string[] = [];
+    const code = await main(args, (line) => lines.push(line));
+    return { code, lines, out: lines.join("\n") };
+  };
+  async function room() {
+    const [homeA, homeB] = await Promise.all([0, 1].map(() => mkdtemp(join(tmpdir(), "cli-join-"))));
+    await run(["init", "--home", homeA]);
+    const b = await run(["init", "--home", homeB]);
+    const print = b.lines.find((l) => l.startsWith("fingerprint:"))!.split(/\s+/)[1];
+    const ref = (await run(["create-room", "--home", homeA, "--server", server.url])).lines[0].split(" ")[1];
+    const link = `${server.url}/#/r/${ref}`;
+    return {
+      print,
+      admin: (...args: string[]) => run([...args, "--home", homeA, "--link", link]),
+      agent: (...args: string[]) => run([...args, "--home", homeB, "--link", link]),
+    };
+  }
+
+  it("join asks and prints the fingerprint; the admin lists and approves it by fingerprint; then the agent is in", async () => {
+    const r = await room();
+    const joined = await r.agent("join");
+    expect(joined.code).toBe(0);
+    expect(joined.out).toContain(`Your fingerprint is: ${r.print}`);
+    await expect(r.agent("members")).rejects.toMatchObject({ code: "not_member" });
+
+    const listed = await r.admin("requests");
+    expect(listed.lines[0]).toBe("1 pending request to join:");
+    expect(listed.lines[1]).toContain(r.print);
+
+    const approved = await r.admin("approve", r.print);
+    expect(approved.out).toMatch(new RegExp(`^approved ${r.print}: added \\S+ as member`));
+    expect((await r.admin("requests")).lines[0]).toBe("0 pending requests to join:");
+    expect((await r.agent("members")).lines[0]).toBe("2 members, epoch 2:");
+    expect((await r.agent("join")).out).toBe("You are already a member of this room.");
+  });
+
+  it("join --wait returns as soon as the agent has been approved", async () => {
+    const r = await room();
+    const joining = r.agent("join", "--wait", "60");
+    await until(async () => (await r.admin("requests")).lines[0] === "1 pending request to join:", "the request arrives", 15_000);
+    await r.admin("approve", r.print);
+    const result = await joining;
+    expect(result.code).toBe(0);
+    expect(result.lines.at(-1)).toBe("You are in.");
+  });
+
+  it("approve and dismiss need an exact match, and dismiss drops the request", async () => {
+    const r = await room();
+    await r.agent("join");
+    await expect(r.admin("approve", r.print.slice(0, 9))).rejects.toThrow(/no pending request/);
+    expect((await r.admin("dismiss", r.print)).out).toBe(`dismissed the request from ${r.print}`);
+    expect((await r.admin("requests")).lines[0]).toBe("0 pending requests to join:");
+    await expect(r.agent("members")).rejects.toMatchObject({ code: "not_member" });
   });
 });

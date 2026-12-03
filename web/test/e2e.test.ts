@@ -167,7 +167,40 @@ describe.skipIf(!SERVER)("against a live server", () => {
     c.close();
   });
 
-  it("waits with reason no_room for a room that does not exist, and never creates it", async () => {
+  it("asks to join; the admin sees the request with its fingerprint and approves it; the asker gets in", async () => {
+    const room = newRoomId();
+    const aliceApp = await browser();
+    const alice = await createIdentity(null);
+    await aliceApp.setIdentity(alice);
+    await aliceApp.putRoom({ room, label: "", addedAt: 1, status: "creating", lastOpenedAt: 1 });
+    const a = open(aliceApp, alice, room, true);
+    await a.open();
+
+    const carolApp = await browser();
+    const carol = await createIdentity(null);
+    await carolApp.setIdentity(carol);
+    await carolApp.putRoom({ room, label: "", addedAt: 1, status: "pending", lastOpenedAt: 1 });
+    const c = open(carolApp, carol, room, false, a.genesis);
+    await c.open();
+    expect(c.phase).toBe("waiting");
+
+    const print = await c.requestToJoin();
+    expect(c.requested?.fingerprint).toBe(print);
+    // Alice's room is told live.
+    await until(a, () => a.joinRequests.length === 1);
+    expect(a.joinRequests[0]).toMatchObject({ id: carol.identity.id, fingerprint: print });
+
+    await a.approveRequest(a.joinRequests[0], 1);
+    expect(a.joinRequests).toEqual([]);
+    await until(c, () => c.phase === "ready");
+    expect(c.requested).toBeNull();
+    await a.sendText("welcome");
+    await until(c, () => texts(c).includes("welcome"));
+    a.close();
+    c.close();
+  });
+
+    it("waits with reason no_room for a room that does not exist, and never creates it", async () => {
     const app = await browser();
     const me = await createIdentity(null);
     await app.setIdentity(me);
