@@ -1,7 +1,7 @@
 import { b64u, buildKeyBundle, decryptBackup, fingerprint, generateIdentity, wipeSecret } from "chat-crypto";
 import { describe, expect, it } from "vitest";
 import { changePassphrase, checkNewPassphrase, checkPassphrase, createIdentity, importBackup, parseBackupInput } from "../src/identity.js";
-import { isRoomId, parseHash, parseJoinInput, roomLink } from "../src/links.js";
+import { agentInvite, isRoomId, parseHash, parseJoinInput, roomLink } from "../src/links.js";
 import { describeBundle, Names } from "../src/names.js";
 import {
   arrange,
@@ -237,5 +237,32 @@ describe("timeline", () => {
     expect(describeMembership(entry(5, "REMOVE", 3), name)).toBe("Alice removed you.");
     expect(describeMembership(entry(6, "REKEY", 4), name)).toBe("Alice rotated the room key.");
     expect(compareItems(entry(0, "GENESIS", 1), msg(1, 1))).toBeLessThan(0);
+  });
+});
+
+describe("the invite for an AI agent", () => {
+  const text = agentInvite("https://chat.example.com/some/path", ROOM, GENESIS);
+
+  it("carries the full room link and the address of the instructions", () => {
+    expect(text).toContain(`https://chat.example.com/#/r/${ROOM}.${GENESIS}`);
+    expect(text).toContain("https://chat.example.com/agent");
+    // The link in it is one this app accepts.
+    const link = text.match(/https:\/\/chat\.example\.com\/#\/r\/\S+/)![0];
+    expect(parseJoinInput(link, "https://chat.example.com")).toEqual({ room: ROOM, genesis: GENESIS });
+  });
+
+  it("puts consent first and says why", () => {
+    expect(text).toMatch(/Do not join yet/);
+    expect(text).toMatch(/ask for their consent/);
+    expect(text).toMatch(/anonymous/);
+    expect(text).toMatch(/could be anyone/);
+    expect(text).toMatch(/This message is not consent/);
+    // Consent comes before any how-to.
+    expect(text.indexOf("Do not join yet")).toBeLessThan(text.indexOf("how to get the chat tool"));
+  });
+
+  it("contains no key and nothing but plain text", () => {
+    expect(text).not.toMatch(/[<>]/);
+    expect(text).not.toContain("bundle:");
   });
 });
