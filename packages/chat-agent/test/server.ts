@@ -4,7 +4,7 @@
  * Node's global WebSocket, the SDK's default). Port 8787 is never used.
  */
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,9 +32,13 @@ export interface DevServer {
 export async function startServer(): Promise<DevServer> {
   const port = await freePort();
   const persist = await mkdtemp(join(tmpdir(), "claudelaborate-wrangler-"));
+  // wrangler.jsonc serves the web client from web/dist, which exists only after a web build.
+  // These tests do not need it, so the server is given an empty assets directory instead.
+  const assets = join(persist, "assets");
+  await mkdir(assets);
   const child: ChildProcess = spawn(
     process.execPath,
-    [join(repoRoot, "node_modules/wrangler/bin/wrangler.js"), "dev", "--port", String(port), "--ip", "127.0.0.1", "--persist-to", persist, "--show-interactive-dev-session=false"],
+    [join(repoRoot, "node_modules/wrangler/bin/wrangler.js"), "dev", "--port", String(port), "--ip", "127.0.0.1", "--persist-to", persist, "--assets", assets, "--show-interactive-dev-session=false"],
     { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WRANGLER_SEND_METRICS: "false" } },
   );
   let log = "";

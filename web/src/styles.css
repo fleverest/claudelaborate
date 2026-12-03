@@ -87,6 +87,12 @@ a {
   gap: 16px;
   flex-wrap: wrap;
 }
+.version {
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
 .trust {
   margin: 0;
   padding: 6px 16px;

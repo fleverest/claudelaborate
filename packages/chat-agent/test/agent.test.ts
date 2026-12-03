@@ -192,7 +192,8 @@ describe("CLI", () => {
 
     // listen with --history prints the message, then stops when the session is closed.
     const lines: string[] = [];
-    const listening = main(["listen", "--home", homeB, "--server", server.url, "--room", roomId, "--history", "--json"], (l) => lines.push(l));
+    // The room link as a human would paste it stands in for --server and --room.
+    const listening = main(["listen", "--home", homeB, "--link", `${server.url}/#/r/${roomId}`, "--history", "--json"], (l) => lines.push(l));
     await until(() => lines.length > 0, "listen prints");
     expect(JSON.parse(lines[0])).toMatchObject({ text: "hello from the cli", kind: 1 });
     process.emit("SIGINT");
@@ -287,5 +288,22 @@ describe("CLI", () => {
     expect(a.session.logState.seq).toBe(5);
     expect([...a.session.members.keys()]).toEqual([ids[0]]);
     await a.close();
+  });
+});
+
+describe("room links on the command line", () => {
+  it("splits a link into the server and the room reference", async () => {
+    const { parseRoomLink } = await import("../src/cli.js");
+    const ref = "wHN6q5CXnWr045x3oO12Hw.tt4oKTaST8Vr-oUzvPkAxDtKG3GYEcoGJXq9V7CKMno";
+    expect(parseRoomLink(`https://chat.example.com/#/r/${ref}`)).toEqual({ server: "https://chat.example.com", room: ref });
+    expect(parseRoomLink(` http://localhost:8791/#/r/${ref} `)).toEqual({ server: "http://localhost:8791", room: ref });
+    for (const bad of ["", "not a url", "https://chat.example.com/", "https://chat.example.com/#/settings", `https://chat.example.com/room/${ref}`, `ftp://x/#/r/${ref}`]) {
+      expect(() => parseRoomLink(bad), bad).toThrow(/room link/);
+    }
+  });
+
+  it("refuses --link together with --server or --room", async () => {
+    const { main } = await import("../src/cli.js");
+    await expect(main(["send", "x", "--link", "https://a.example/#/r/abc", "--server", "https://a.example"], () => undefined)).rejects.toThrow(/either --link/);
   });
 });

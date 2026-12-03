@@ -16,12 +16,14 @@
   // Requests under /room/* always go to the Worker first (health and the
   // WebSocket), even if an asset of that name existed. Everything else is
   // served from the assets when a file matches, and otherwise falls through
-  // to the Worker, which answers 404. Room links put the room in the URL
+  // to the Worker, which answers 404 (or, for /agent, the agent instructions). Room links put the room in the URL
   // fragment (/#/r/<id>), so a link is a request for "/" and never reaches
   // the /room/* routes. No SPA fallback: an unknown path is a 404, not the app.
   // Headers (CSP and friends) come from web/public/_headers.
   "assets": {
     "directory": "./web/dist",
+    // Lets the Worker read one asset itself: the agent instructions, served at /agent.
+    "binding": "ASSETS",
     "run_worker_first": ["/room/*"],
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "none"

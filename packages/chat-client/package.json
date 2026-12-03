@@ -11,14 +11,18 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist", "src"],
-  "engines": { "node": ">=22" },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
   "dependencies": {
     "chat-crypto": "0.1.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "prepare": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.workers.json && tsc -p tsconfig.test.json && tsc -p tsconfig.integration.json",
     "test": "vitest run"
   }

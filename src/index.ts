@@ -2,8 +2,28 @@ import { decodeRoomId, parseRoomPath, Room } from "./room";
 
 export { Room };
 
+async function agentInstructions(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return Response.json({ error: "method_not_allowed" }, { status: 405 });
+  }
+  const asset = await env.ASSETS.fetch(new URL("/agent.md", request.url));
+  if (!asset.ok) return Response.json({ error: "not_found" }, { status: 404 });
+  return new Response(request.method === "HEAD" ? null : asset.body, {
+    headers: {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "Cache-Control": "no-cache",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
 export default {
   async fetch(request, env): Promise<Response> {
+    const url = new URL(request.url);
+    // Instructions for AI agents: web/public/agent.md, served as Markdown at a
+    // path that is easy to say and to fetch.
+    if (url.pathname === "/agent" || url.pathname === "/agent/") return agentInstructions(request, env);
+
     const path = parseRoomPath(request.url);
     if (!path) return Response.json({ error: "not_found" }, { status: 404 });
     if (!decodeRoomId(path.roomId)) return Response.json({ error: "bad_room_id" }, { status: 400 });
