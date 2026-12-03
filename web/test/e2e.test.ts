@@ -160,7 +160,7 @@ describe.skipIf(!SERVER)("against a live server", () => {
     await c.addMember(info.bytes, info.id, 1);
     await c.sendText("hello agent");
 
-    await agentCli(home, "send", "hello browser", "--server", SERVER!, "--room", `${room}.${c.genesis}`);
+    await agentCli(home, "send", "--force", "hello browser", "--server", SERVER!, "--room", `${room}.${c.genesis}`);
     await until(c, () => texts(c).includes("hello browser"));
     const fromAgent = c.timeline.find((i) => i.type === "message" && i.text === "hello browser");
     expect(fromAgent && fromAgent.type === "message" && fromAgent.sender).toBe(info.id);
