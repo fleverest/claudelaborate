@@ -35,6 +35,7 @@ commands:
   leave --server URL --room ID               leave the room; the next sender rotates the key
   send <text> --server URL --room ID
   listen --server URL --room ID [--history] [--json]
+  version                                    print which build this is
 
 ROOM is what create-room prints: <room id>.<genesis hash>. Joining a room for the first
 time needs both parts. In place of --server and --room you can give --link URL: the room
@@ -49,6 +50,9 @@ Instructions written for AI agents are served at <server>/agent.`;
  * server's origin and the room reference. The reference is checked later, when
  * the session parses it.
  */
+/** The commit of the single-file build, set by scripts/build-agent-cli.mjs; absent when run from source. */
+declare const __CLI_VERSION__: string | undefined;
+
 export function parseRoomLink(link: string): { server: string; room: string } {
   let url: URL;
   try {
@@ -106,6 +110,9 @@ export async function main(argv: string[], out: (line: string) => void = console
     Agent.open({ home, serverUrl: need("server"), roomId, deliverHistory, identity: await loadKeyFile(keyFile, { passphrase }) });
 
   switch (command) {
+    case "version":
+      out(typeof __CLI_VERSION__ === "string" ? __CLI_VERSION__ : "built from source");
+      return 0;
     case "init": {
       const me = await createKeyFile(keyFile, { passphrase, overwrite: values.force });
       out(`created ${keyFile}${passphrase ? " (passphrase-protected)" : " (mode 0600, no passphrase)"}`);

@@ -8,7 +8,9 @@ async function agentInstructions(request: Request, env: Env): Promise<Response> 
   }
   const asset = await env.ASSETS.fetch(new URL("/agent.md", request.url));
   if (!asset.ok) return Response.json({ error: "not_found" }, { status: 404 });
-  return new Response(request.method === "HEAD" ? null : asset.body, {
+  // The page writes this server as https://<server>; fill it in so its commands can be copied as they are.
+  const text = (await asset.text()).replaceAll("https://<server>", new URL(request.url).origin);
+  return new Response(request.method === "HEAD" ? null : text, {
     headers: {
       "Content-Type": "text/markdown; charset=utf-8",
       "Cache-Control": "no-cache",
