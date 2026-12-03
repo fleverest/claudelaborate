@@ -201,6 +201,51 @@ describe("CLI", () => {
     await expect(run(["send", "x", "--home", homeA, "--server", server.url])).rejects.toThrow("--room is required");
   });
 
+  it("make-admin: the new admin can add people, and the one who granted it stays an admin", async () => {
+    const homes = await Promise.all([0, 1, 2].map(() => mkdtemp(join(tmpdir(), "cli-admin-"))));
+    const run = async (args: string[]) => {
+      const lines: string[] = [];
+      const code = await main(args, (line) => lines.push(line));
+      return { code, out: lines.join("\n") };
+    };
+    const ids: string[] = [];
+    const bundles: string[] = [];
+    for (const h of homes) {
+      const init = await run(["init", "--home", h]);
+      ids.push(init.out.match(/id:\s+(\S+)/)![1]);
+      bundles.push(init.out.match(/bundle:\s+(\S+)/)![1]);
+    }
+    const [homeA, homeB] = homes;
+    const roomId = (await run(["create-room", "--home", homeA, "--server", server.url])).out.match(/room: (\S+)/)![1];
+    const common = ["--server", server.url, "--room", roomId];
+    await run(["add", bundles[1], "--home", homeA, ...common]);
+
+    // A plain member cannot make anyone an admin, or add anyone.
+    await expect(run(["make-admin", ids[1], "--home", homeB, ...common])).rejects.toMatchObject({ code: "not_admin" });
+    await expect(run(["add", bundles[2], "--home", homeB, ...common])).rejects.toMatchObject({ code: "not_admin" });
+
+    const made = await run(["make-admin", ids[1], "--home", homeA, ...common]);
+    expect(made.code).toBe(0);
+    expect(made.out).toMatch(/^made \S+ \(\w{4}-\w{4}-\w{4}-\w{4}\) an admin at log seq 2$/);
+    expect(made.out).toContain(ids[1]);
+    await expect(run(["make-admin", ids[1], "--home", homeA, ...common])).rejects.toMatchObject({ code: "already_admin" });
+
+    // The new admin can now add someone.
+    expect((await run(["add", bundles[2], "--home", homeB, ...common])).code).toBe(0);
+
+    // Both are admins in the verified log.
+    const a = await Agent.open({ home: homeA, serverUrl: server.url, roomId, session: fast });
+    await a.connect();
+    expect(new Map(a.session.members)).toEqual(
+      new Map([
+        [ids[0], 2],
+        [ids[1], 2],
+        [ids[2], 1],
+      ]),
+    );
+    await a.close();
+  });
+
   it("remove and leave", async () => {
     const homes = await Promise.all([0, 1, 2].map(() => mkdtemp(join(tmpdir(), "cli-rm-"))));
     const run = async (args: string[]) => {

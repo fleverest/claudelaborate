@@ -338,6 +338,12 @@ export class RoomController {
     await this.session.addMember(bundle, { expectedId, role });
   }
 
+  /** Makes a member an admin. This identity stays an admin. */
+  async makeAdmin(id: string): Promise<void> {
+    if (!this.session) throw new Error("not connected");
+    await this.session.makeAdmin(id);
+  }
+
   // --------------------------------------------------------------- locks
 
   private async acquireLock(): Promise<boolean> {

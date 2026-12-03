@@ -7,6 +7,7 @@
  *   create-room                  create a new room with this identity as admin
  *   add <bundle>                 add a member to a room (admin only)
  *   remove <id>                  remove a member and rotate the room key (admin only)
+ *   make-admin <id>              make a member an admin; you stay one (admin only)
  *   leave                        leave a room (the next sender rotates the key)
  *   send <text>                  send one message
  *   listen                       print messages as they arrive (Ctrl-C to stop)
@@ -32,6 +33,7 @@ commands:
   create-room --server URL [--room ID]       create a room; prints its ID
   add <bundle> --server URL --room ID [--admin] [--share-history] [--expect-id ID]
   remove <id> --server URL --room ID         remove a member (admin only); rotates the room key
+  make-admin <id> --server URL --room ID     make a member an admin (admin only); you stay an admin
   leave --server URL --room ID               leave the room; the next sender rotates the key
   send <text> --server URL --room ID
   listen --server URL --room ID [--history] [--json]
@@ -118,14 +120,17 @@ export async function main(argv: string[], out: (line: string) => void = console
       if (!bundle) throw new Error("add needs the member's bundle");
       const agent = await openAgent(need("room"));
       await agent.connect();
-      const result = await agent.addMember(bundle, {
-        admin: values.admin,
-        shareHistory: values["share-history"],
-        expectedId: values["expect-id"],
-      });
-      const print = await fingerprint(fromB64u(result.member));
-      out(`added ${result.member} (${print}) as ${values.admin ? "admin" : "member"} at log seq ${result.seq}, epoch ${result.epoch}`);
-      await agent.close();
+      try {
+        const result = await agent.addMember(bundle, {
+          admin: values.admin,
+          shareHistory: values["share-history"],
+          expectedId: values["expect-id"],
+        });
+        const print = await fingerprint(fromB64u(result.member));
+        out(`added ${result.member} (${print}) as ${values.admin ? "admin" : "member"} at log seq ${result.seq}, epoch ${result.epoch}`);
+      } finally {
+        await agent.close();
+      }
       return 0;
     }
     case "remove": {
@@ -137,6 +142,20 @@ export async function main(argv: string[], out: (line: string) => void = console
         const result = await agent.removeMember(member);
         const print = await fingerprint(fromB64u(result.member));
         out(`removed ${result.member} (${print}) at log seq ${result.seq}; new epoch ${result.epoch}, key wrapped for ${agent.session.members.size} remaining member(s)`);
+      } finally {
+        await agent.close();
+      }
+      return 0;
+    }
+    case "make-admin": {
+      const member = rest[0];
+      if (!member) throw new Error("make-admin needs the member's id (as printed by `bundle`)");
+      const agent = await openAgent(need("room"));
+      await agent.connect();
+      try {
+        const result = await agent.makeAdmin(member);
+        const print = await fingerprint(fromB64u(result.member));
+        out(`made ${result.member} (${print}) an admin at log seq ${result.seq}`);
       } finally {
         await agent.close();
       }

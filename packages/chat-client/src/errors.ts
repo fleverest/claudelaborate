@@ -26,8 +26,10 @@ export type SessionErrorCode =
   | "no_key"
   | "no_bundle"
   | "not_admin"
-  /** `removeMember`/`leave`: the identity is not a member in the verified log (e.g. already removed). */
+  /** `removeMember`/`makeAdmin`/`leave`: the identity is not a member in the verified log (e.g. already removed). */
   | "not_a_member"
+  /** `makeAdmin`: the member is already an admin. */
+  | "already_admin"
   /** `leave`: the last admin of a room with other members cannot leave. */
   | "last_admin"
   /** A first join was attempted without the room's genesis hash. */
