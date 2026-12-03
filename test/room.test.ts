@@ -1147,5 +1147,5 @@ describe("join requests", () => {
     const fx = await roomWith(1);
     for (let i = 0; i < 50; i++) await request(fx.room, await joinRequest(fx.room, await newIdentity()));
     expect((await request(fx.room, await joinRequest(fx.room, await newIdentity())))[0]).toMatchObject({ code: "too_many_requests" });
-  });
+  }, 30_000); // 51 identities and sockets
 });

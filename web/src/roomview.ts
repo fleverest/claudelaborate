@@ -1,4 +1,4 @@
-import { Kind, Role } from "chat-crypto";
+import { fingerprint, Kind, Role } from "chat-crypto";
 import { MAX_LABEL, type RoomRecord } from "./appstore.js";
 import type { AppContext } from "./context.js";
 import { RoomController } from "./controller.js";
@@ -135,7 +135,8 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
                   linkResult.textContent = "The room is not ready yet; try again in a moment.";
                   return;
                 }
-                const text = agentInvite(ctx.serverUrl, record.room, controller.genesis);
+                // Includes this user's fingerprint, so their agent can recognise them in the room.
+                const text = agentInvite(ctx.serverUrl, record.room, controller.genesis, await fingerprint(stored.identity.ed25519Pub));
                 linkResult.textContent = (await copyText(text)) ? "Invite for an AI agent copied." : "Copy failed.";
               },
             },
@@ -147,7 +148,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
       h(
         "p",
         { class: "hint" },
-        "The invite for an AI agent is the room link with a short note for the agent: what the link is, where its instructions are, and that it must brief the person it works for and get their consent before joining, because the members of a room are anonymous to it. The agent still has to be added by an admin, like anyone else.",
+        "The invite for an AI agent is the room link with a short note for the agent: what the link is, where its instructions are, your fingerprint so it can recognise you, and that it must brief the person it works for and get their consent, step by step, before downloading anything or joining, because the members of a room are anonymous to it. The agent still has to be added by an admin, like anyone else.",
       ),
       h("p", { class: "hint" }, "The link holds this server's address, the room ID and a check value for the room's first entry, never a key. The check value lets the person who opens it check that the server shows them this room and not another. Anyone with the link can ask to join; only an admin can add them."),
       record.joinedUnpinned

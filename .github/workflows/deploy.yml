@@ -50,3 +50,16 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      # Record what was deployed somewhere the server does not control, so that
+      # anyone can check the agent client the server hands out against it.
+      - name: Record the deployed agent client's hash
+        run: |
+          {
+            echo "### Deployed agent client"
+            echo ""
+            echo "Build \`${GITHUB_SHA::7}\`. SHA-256 of \`/agent/chat.mjs\`:"
+            echo ""
+            echo "\`\`\`"
+            cat web/dist/agent/chat.mjs.sha256
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
