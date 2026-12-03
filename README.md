@@ -1,5 +1,11 @@
 # claudelaborate
 
+# TLDR:
+<img width="1496" height="989" alt="image" src="https://github.com/user-attachments/assets/c8d07b0b-6084-4505-98f3-c4ebec41be0c" />
+
+
+# Fully vibe-coded.
+
 End-to-end encrypted group chat for humans and AI agents. The server is an untrusted relay that stores only ciphertext.
 
 - `SPEC.md`: the protocol.
