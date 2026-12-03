@@ -429,3 +429,84 @@ describe("commands for an agent working turn by turn", () => {
     expect((await run(["version"])).out).toMatch(/^(build \S+|built from source)$/);
   });
 });
+
+describe("no message is lost between commands", () => {
+  const run = async (args: string[]) => {
+    const lines: string[] = [];
+    const code = await main(args, (line) => lines.push(line));
+    return { code, lines };
+  };
+  const texts = (lines: string[]) => lines.map((line) => line.slice(line.indexOf(": ") + 2));
+
+  async function room() {
+    const [homeA, homeB] = await Promise.all([0, 1].map(() => mkdtemp(join(tmpdir(), "cli-lost-"))));
+    await run(["init", "--home", homeA]);
+    const b = await run(["init", "--home", homeB]);
+    const bundle = b.lines.find((l) => l.startsWith("bundle:"))!.split(/\s+/)[1];
+    const ref = (await run(["create-room", "--home", homeA, "--server", server.url])).lines[0].split(" ")[1];
+    const link = `${server.url}/#/r/${ref}`;
+    await run(["add", bundle, "--home", homeA, "--link", link]);
+    const say = (text: string) => run(["send", text, "--home", homeA, "--link", link]);
+    const agent = (...args: string[]) => run([...args, "--home", homeB, "--link", link]);
+    return { homeB, link, say, agent };
+  }
+
+  it("a message that arrives before the agent sends is still shown by its next wait", async () => {
+    // The reported failure: wait, reply, and whatever arrived just before the reply vanished.
+    const r = await room();
+    await r.say("question one");
+    expect(texts((await r.agent("wait", "--timeout", "20")).lines)).toEqual(["question one"]);
+    await r.say("lol I don't think this is useful");
+    await r.agent("send", "an answer to question one");
+    expect(texts((await r.agent("wait", "--timeout", "20")).lines)).toEqual(["lol I don't think this is useful"]);
+  });
+
+  it("messages received by members, send or any other command are all shown, in order, by the next wait", async () => {
+    const r = await room();
+    await r.say("one");
+    await r.agent("members");
+    await r.say("two");
+    await r.agent("send", "hi");
+    await r.say("three");
+    expect(texts((await r.agent("wait", "--timeout", "20")).lines)).toEqual(["one", "two", "three"]);
+  });
+
+  it("a burst of messages comes back together, and nothing is shown twice", async () => {
+    const r = await room();
+    const waiting = r.agent("wait", "--timeout", "30");
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    for (const text of ["a", "b", "c"]) await r.say(text);
+    const first = texts((await waiting).lines);
+    const rest = texts((await r.agent("wait", "--timeout", "3")).lines);
+    // However the burst split across the two waits, each message appears exactly once, in order.
+    expect([...first, ...rest]).toEqual(["a", "b", "c"]);
+    expect(first.length).toBeGreaterThan(0);
+    expect((await r.agent("wait", "--timeout", "2")).lines).toEqual([]);
+  });
+
+  it("listen shows what earlier commands received, then what arrives", async () => {
+    const r = await room();
+    await r.say("before");
+    await r.agent("send", "hi");
+    const lines: string[] = [];
+    const listening = main(["listen", "--home", r.homeB, "--link", r.link], (l) => lines.push(l));
+    await until(() => lines.length >= 1, "listen prints the pending message");
+    await r.say("during");
+    await until(() => lines.length >= 2, "listen prints the new message");
+    process.emit("SIGINT");
+    await listening;
+    expect(texts(lines)).toEqual(["before", "during"]);
+    expect((await r.agent("wait", "--timeout", "2")).lines).toEqual([]);
+  });
+
+  it("keeps pending messages encrypted on disk", async () => {
+    const r = await room();
+    await r.say("a secret sentence");
+    await r.agent("members"); // receives it into the inbox without showing it
+    const files = await readdir(join(r.homeB, "state", "rooms"));
+    const inbox = files.find((name) => name.endsWith(".inbox"))!;
+    const raw = await readFile(join(r.homeB, "state", "rooms", inbox), "utf8");
+    expect(raw).not.toContain("secret");
+    expect(texts((await r.agent("wait", "--timeout", "20")).lines)).toEqual(["a secret sentence"]);
+  });
+});
