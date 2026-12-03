@@ -1,30 +1,41 @@
 /**
- * App shell: routing, onboarding (create or import an identity), the room
- * list, settings (key, backup, nicknames, storage, limits).
+ * App shell: routing, the two-pane layout (chat list on the left, the open
+ * chat or page on the right), onboarding (a step-by-step wizard to create or
+ * import an identity), and settings (key, backup, nicknames, storage, limits).
  */
 import "./styles.css";
 import { newRoomId } from "chat-client";
-import { AppStore, MAX_LABEL, type StoredIdentity } from "./appstore.js";
+import { AppStore, MAX_LABEL, type RoomRecord, type StoredIdentity } from "./appstore.js";
 import type { AppContext } from "./context.js";
 import { openDatabase } from "./db.js";
-import { copyText, download, field, formatTime, h, replace } from "./dom.js";
+import { copyText, download, field, h, replace } from "./dom.js";
 import { backupText, changePassphrase, checkNewPassphrase, checkPassphrase, createIdentity, importBackup, MIN_PASSPHRASE, parseBackupInput } from "./identity.js";
 import { parseHash, parseJoinInput, roomHash } from "./links.js";
 import { describeBundle, Names } from "./names.js";
 import { type RoomView, roomView } from "./roomview.js";
+import { arrange, describeMembership, type MembershipItem, type MessageItem, type TimelineItem } from "./timeline.js";
+import { avatar, icon, initials, personInitials, roomDisplayName, shortTime } from "./ui.js";
 import { identityDetails, nicknameEditor, ownKeyCard } from "./widgets.js";
 
+const appEl = document.getElementById("app") as HTMLElement;
+const sidebar = document.getElementById("sidebar") as HTMLElement;
 const main = document.getElementById("main") as HTMLElement;
 const statusLine = document.getElementById("status") as HTMLElement;
-const nav = document.getElementById("nav") as HTMLElement;
 // Which build this is: the commit hash, set at build time.
-const versionEl = document.getElementById("version");
-if (versionEl) versionEl.textContent = typeof __BUILD_VERSION__ === "string" ? `build ${__BUILD_VERSION__}` : "";
+const BUILD = typeof __BUILD_VERSION__ === "string" ? __BUILD_VERSION__ : "";
+
+const TRUST_TEXT =
+  "Messages are encrypted in this browser. But this page's code is served by the same server that relays them, so you are trusting that server not to change it.";
+
+type Kid = Node | string | null | undefined | false;
 
 let current: RoomView | null = null;
-/** Set right after creating an identity, to prompt for saving the backup once. */
-let showBackupNotice = false;
+/** The room open in the right pane, highlighted in the chat list. */
+let activeRoom: string | null = null;
+/** Newest item seen live in a room this session (the store may not keep history). */
+const activity = new Map<string, TimelineItem>();
 let statusTimer: ReturnType<typeof setTimeout> | undefined;
+let sidebarTimer: ReturnType<typeof setTimeout> | undefined;
 
 function supported(): string | null {
   if (!window.isSecureContext || !crypto?.subtle) return "This page needs a secure context (HTTPS) for WebCrypto.";
@@ -82,6 +93,19 @@ async function start(): Promise<void> {
     setNickname: async (id, name) => {
       await app.setNickname(id, name);
       ctx.names.nicknames = await app.getNicknames();
+      ctx.refreshSidebar();
+    },
+    refreshSidebar: () => {
+      clearTimeout(sidebarTimer);
+      sidebarTimer = setTimeout(() => void renderSidebar(ctx), 200);
+    },
+    noteActivity: (room, item) => {
+      const previous = activity.get(room);
+      if (previous?.key === item.key) return;
+      if (!previous || itemTime(item) >= itemTime(previous)) {
+        activity.set(room, item);
+        ctx.refreshSidebar();
+      }
     },
   };
   if (stored) void requestPersistence();
@@ -108,13 +132,21 @@ async function render(ctx: AppContext): Promise<void> {
   current?.dispose();
   current = null;
   const route = parseHash(location.hash);
-  renderNav(ctx);
   if (ctx.stored) await ctx.names.ensure([ctx.stored.identity.id]);
   if (seq !== renderSeq) return;
 
   if (!ctx.stored) {
+    setLayout("onboarding");
+    activeRoom = null;
     replace(main, onboarding(ctx, route.view === "room" ? route.room : null));
-  } else if (route.view === "room") {
+    if (seq === renderSeq) focusHeading();
+    return;
+  }
+  setLayout("app", route.view === "home" ? "list" : "detail");
+  activeRoom = route.view === "room" ? route.room : null;
+  void renderSidebar(ctx);
+
+  if (route.view === "room") {
     let record = await ctx.app.getRoom(route.room);
     if (!record) {
       // Opened from a link: remember the room and wait to be added.
@@ -122,23 +154,23 @@ async function render(ctx: AppContext): Promise<void> {
         // A bare room ID gives nothing to check the room against: the server could show any room it liked.
         replace(
           main,
-          h(
-            "section",
-            null,
-            h("h1", { tabindex: -1 }, "This link is incomplete"),
+          page(
+            "This link is incomplete",
             h(
               "p",
               { class: "warn", role: "alert" },
               "This link has a room ID but not the room's fingerprint, so this app cannot check that the server shows you the room your contact meant. It was not opened.",
             ),
-            h("p", null, "Ask whoever sent it for the full link. In their room it is under “Room link and local name”, and looks like …/#/r/<room>.<fingerprint>."),
-            h("p", null, h("a", { href: "#/" }, "Go to your rooms")),
+            h("p", null, "Ask whoever sent it for the full link. In their room it is under “Room info”, then “Link & name”, and looks like …/#/r/<room>.<fingerprint>."),
+            h("p", null, h("a", { href: "#/" }, "Go to your chats")),
           ),
         );
+        if (seq === renderSeq) focusHeading();
         return;
       }
       record = { room: route.room, label: "", addedAt: Date.now(), status: "pending", lastOpenedAt: Date.now(), genesis: route.genesis };
       await ctx.app.putRoom(record);
+      ctx.refreshSidebar();
     } else if (route.genesis && !record.genesis && record.status === "pending") {
       record = (await ctx.app.updateRoom(route.room, { genesis: route.genesis })) ?? record;
     }
@@ -147,10 +179,8 @@ async function render(ctx: AppContext): Promise<void> {
       // Same room ID, different first entry: not the room this device knows.
       replace(
         main,
-        h(
-          "section",
-          null,
-          h("h1", { tabindex: -1 }, "This link does not match your room"),
+        page(
+          "This link does not match your room",
           h(
             "p",
             { class: "warn", role: "alert" },
@@ -159,6 +189,7 @@ async function render(ctx: AppContext): Promise<void> {
           h("p", null, h("a", { href: roomHash(record.room, record.genesis ?? null) }, "Open the room you already have")),
         ),
       );
+      if (seq === renderSeq) focusHeading();
       return;
     }
     current = roomView(ctx, record);
@@ -168,112 +199,409 @@ async function render(ctx: AppContext): Promise<void> {
   } else if (route.view === "about") {
     replace(
       main,
-      h("h1", null, "About this app"),
-      limitsSection(),
-      h(
-        "p",
-        null,
-        "Bringing an AI agent into a room? Point it at ",
-        h("span", { class: "mono" }, `${location.origin}/agent`),
-        ". That page tells an agent how to join and what to ask you for.",
+      page(
+        "About this app",
+        limitsSection(),
+        h(
+          "p",
+          null,
+          "Bringing an AI agent into a room? Point it at ",
+          h("span", { class: "mono" }, `${location.origin}/agent`),
+          ". That page tells an agent how to join and what to ask you for.",
+        ),
       ),
-      h("p", null, h("a", { href: "#/" }, "Back")),
     );
   } else if (route.view === "invalid") {
-    replace(main, h("h1", null, "Not found"), h("p", null, route.reason), h("p", null, h("a", { href: "#/" }, "Go to your rooms")));
+    replace(main, page("Not found", h("p", null, route.reason), h("p", null, h("a", { href: "#/" }, "Go to your chats"))));
   } else {
-    replace(main, await home(ctx));
+    replace(main, home(ctx));
   }
   if (seq === renderSeq) focusHeading();
 }
 
-function renderNav(ctx: AppContext): void {
-  replace(
-    nav,
-    ctx.stored ? h("a", { href: "#/" }, "Rooms") : null,
-    ctx.stored ? h("a", { href: "#/settings" }, "Key, backup & settings") : null,
+/** Onboarding fills the window; the app shows the chat list and a pane ("list"/"detail" matter on narrow screens). */
+function setLayout(mode: "onboarding" | "app", view: "list" | "detail" = "list"): void {
+  appEl.dataset.mode = mode;
+  appEl.dataset.view = view;
+  sidebar.hidden = mode !== "app";
+}
+
+/** A page in the right pane: a header (with a way back on narrow screens) and scrolling content. */
+function page(title: string, ...children: Kid[]): HTMLElement {
+  return h(
+    "div",
+    { class: "page" },
+    h(
+      "header",
+      { class: "page-head" },
+      h("a", { href: "#/", class: "button icon-btn back-btn", aria: { label: "Back to chats" } }, icon("back")),
+      h("h1", { tabindex: -1 }, title),
+    ),
+    h("div", { class: "page-body" }, ...children),
   );
 }
 
-// ------------------------------------------------------------- onboarding
+// ------------------------------------------------------------ chat list
 
-function onboarding(ctx: AppContext, pendingRoom: string | null): HTMLElement {
-  const pass = h("input", { type: "password", autocomplete: "new-password", minlength: MIN_PASSPHRASE });
-  const pass2 = h("input", { type: "password", autocomplete: "new-password" });
-  const noBackup = h("input", { type: "checkbox", id: "no-backup" });
-  const createMsg = h("div", { aria: { live: "polite" } });
-  const createBtn = h("button", { type: "submit", class: "primary" }, "Create my identity");
-  noBackup.addEventListener("change", () => {
-    pass.disabled = pass2.disabled = noBackup.checked;
-  });
+const itemTime = (item: TimelineItem): number => (item.type === "message" ? item.serverTime || item.sentAt : item.recordedAt);
 
+/** The newest message or membership change in a room, in the order the room shows them. */
+async function lastItem(ctx: AppContext, room: string): Promise<MessageItem | MembershipItem | null> {
+  const arranged = arrange(await ctx.app.getTimeline(room));
+  for (let i = arranged.length - 1; i >= 0; i--) {
+    const item = arranged[i];
+    if (item.type === "message" || item.type === "membership") return item;
+  }
+  return null;
+}
+
+function previewOf(ctx: AppContext, record: RoomRecord, last: TimelineItem | null): Kid[] {
+  if (record.status === "pending") return ["Waiting to be added"];
+  if (record.status === "creating") return ["Being created…"];
+  if (record.status === "removed") return ["You are no longer a member"];
+  if (!last) return ["No messages yet"];
+  if (last.type === "message") {
+    const who = last.own ? "You" : ctx.names.label(last.sender);
+    return [h("span", { class: "who" }, `${who}: `), last.supported ? (last.text ?? "") : "Unsupported message"];
+  }
+  if (last.type === "membership") return [describeMembership(last, (id) => ctx.names.label(id))];
+  return [""];
+}
+
+let sidebarSeq = 0;
+async function renderSidebar(ctx: AppContext): Promise<void> {
+  const stored = ctx.stored;
+  if (!stored) return;
+  const seq = ++sidebarSeq;
+  const rooms = await ctx.app.getRooms();
+  const entries = await Promise.all(
+    rooms.map(async (record) => {
+      const fromStore = await lastItem(ctx, record.room);
+      const live = activity.get(record.room) ?? null;
+      const last = live && (!fromStore || itemTime(live) >= itemTime(fromStore)) ? live : fromStore;
+      return { record, last, time: last ? itemTime(last) : record.lastOpenedAt };
+    }),
+  );
+  const ids = entries.flatMap(({ last }) => (last?.type === "message" ? [last.sender] : last?.type === "membership" ? [last.signer, last.subject ?? ""] : []));
+  await ctx.names.ensure([stored.identity.id, ...ids.filter((id) => id.length === 43)]);
+  if (seq !== sidebarSeq) return;
+  entries.sort((a, b) => b.time - a.time);
+
+  const list =
+    entries.length === 0
+      ? h("p", { class: "chat-empty" }, "No chats yet. Press + to create a room, or open a room link someone sent you.")
+      : h(
+          "ul",
+          null,
+          ...entries.map(({ record, last, time }) => {
+            const name = roomDisplayName(record);
+            return h(
+              "li",
+              null,
+              h(
+                "a",
+                {
+                  href: roomHash(record.room, record.genesis ?? null),
+                  class: "chat-row",
+                  aria: record.room === activeRoom ? { current: "page" } : undefined,
+                },
+                avatar(initials(record.label || "#"), record.room),
+                h(
+                  "span",
+                  { class: "chat-main" },
+                  h("span", { class: "chat-top" }, h("span", { class: "chat-name", dir: "auto" }, name), h("span", { class: "chat-time" }, shortTime(time))),
+                  h("span", { class: "chat-preview", dir: "auto" }, ...previewOf(ctx, record, last)),
+                ),
+              ),
+            );
+          }),
+        );
+
+  replace(
+    sidebar,
+    h(
+      "div",
+      { class: "side-head" },
+      h("a", { href: "#/", class: "brand" }, h("span", { class: "logo", aria: { hidden: "true" } }), h("span", { class: "brand-name" }, "claudelaborate")),
+      h("button", { type: "button", class: "icon-btn new-chat", title: "New chat", aria: { label: "New chat" }, on: { click: () => openNewChat(ctx) } }, icon("plus")),
+    ),
+    h("p", { class: "side-label", aria: { hidden: "true" } }, "Chats"),
+    h("nav", { class: "chat-list", aria: { label: "Chats" } }, list),
+    h(
+      "div",
+      { class: "side-foot" },
+      h(
+        "div",
+        { class: "me-row" },
+        avatar(personInitials(undefined, ctx.names.fingerprintOf(stored.identity.id)), stored.identity.id, "sm"),
+        h("span", { class: "me-text" }, h("strong", null, "You"), h("span", { class: "mono fp" }, ctx.names.fingerprintOf(stored.identity.id))),
+        h("a", { href: "#/settings", class: "button icon-btn", title: "Key, backup & settings", aria: { label: "Key, backup & settings" } }, icon("settings")),
+      ),
+      stored.backup ? null : h("a", { href: "#/settings", class: "side-warn" }, "⚠ This identity has no backup"),
+      h("p", { class: "side-trust" }, icon("lock"), h("span", null, TRUST_TEXT, " ", h("a", { href: "#/about" }, "What this cannot protect"))),
+      BUILD ? h("span", { class: "version", title: "Which release of this app you are looking at. The agent tool prints the same label for the same release." }, `build ${BUILD}`) : null,
+    ),
+  );
+  sidebar.hidden = appEl.dataset.mode !== "app";
+}
+
+/** The "New chat" pop-up: create a room, or open a link someone sent. */
+function openNewChat(ctx: AppContext): void {
+  const label = h("input", { type: "text", maxlength: MAX_LABEL, autocomplete: "off", placeholder: "e.g. Project team" });
+  const joinInput = h("input", { type: "text", autocomplete: "off", spellcheck: false, placeholder: "Paste the room link" });
+  const joinMsg = h("div", { aria: { live: "polite" } });
+  const dialog = h("dialog", { class: "dialog", aria: { labelledby: "new-chat-title" } });
+  const createButton = h("button", { type: "submit", class: "primary" }, "Create room");
   const createForm = h(
     "form",
     {
       on: {
         submit: async (event) => {
           event.preventDefault();
-          let passphrase: string | null = null;
-          if (!noBackup.checked) {
-            const problem = checkNewPassphrase(pass.value, pass2.value);
-            if (problem) {
-              replace(createMsg, h("p", { class: "error", role: "alert" }, problem));
-              pass.focus();
-              return;
-            }
-            passphrase = pass.value;
-          }
-          createBtn.disabled = true;
-          replace(createMsg, h("p", null, passphrase ? "Creating your identity and encrypting its backup (a few seconds)…" : "Creating your identity…"));
-          try {
-            const stored = await createIdentity(passphrase);
-            passphrase = null;
-            pass.value = pass2.value = "";
-            await adopt(ctx, stored);
-            ctx.announce("Identity created.");
-            // From a room link: go straight on to the room. Otherwise show the backup to save.
-            if (pendingRoom || !stored.backup) ctx.rerender();
-            else {
-              showBackupNotice = true;
-              ctx.navigate("#/settings");
-            }
-          } catch (error) {
-            replace(createMsg, h("p", { class: "error", role: "alert" }, `Failed: ${(error as Error).message}`));
-            createBtn.disabled = false;
-          }
+          if (createButton.disabled) return;
+          createButton.disabled = true;
+          const room = newRoomId();
+          await ctx.app.putRoom({ room, label: label.value, addedAt: Date.now(), status: "creating", lastOpenedAt: Date.now() });
+          dialog.close();
+          ctx.navigate(roomHash(room));
         },
       },
     },
-    h("h2", null, "New identity"),
-    h(
-      "p",
-      null,
-      "Your identity is a key pair made in this browser. The private keys are stored so that not even this page's own code can read them out again. That means a backup can only be made now, while they are being created.",
-    ),
-    field("Backup passphrase", pass, `At least ${MIN_PASSPHRASE} characters. It encrypts the backup; nobody can recover it for you.`),
-    field("Repeat passphrase", pass2),
+    h("h3", null, "Create a room"),
+    h("p", { class: "hint" }, "You become its first admin. Then add people from the room's info."),
+    field("Name (optional, only on this device)", label),
+    createButton,
+  );
+  const joinForm = h(
+    "form",
+    {
+      on: {
+        submit: (event) => {
+          event.preventDefault();
+          const parsed = parseJoinInput(joinInput.value, ctx.serverUrl);
+          if ("error" in parsed) {
+            replace(joinMsg, h("p", { class: "error", role: "alert" }, parsed.error));
+            return;
+          }
+          dialog.close();
+          ctx.navigate(roomHash(parsed.room, parsed.genesis));
+        },
+      },
+    },
+    h("h3", null, "Open a room link"),
+    field("Room link", joinInput, "Paste a link someone sent you. Opening it in the browser works too."),
+    h("button", { type: "submit" }, "Open"),
+    joinMsg,
+  );
+  replace(
+    dialog,
     h(
       "div",
-      { class: "field check" },
-      noBackup,
-      h("label", { for: "no-backup" }, "No backup. I understand this identity can then never be exported or moved, and is lost if this browser's data is cleared."),
+      { class: "dialog-head" },
+      h("h2", { id: "new-chat-title" }, "New chat"),
+      h("button", { type: "button", class: "icon-btn", aria: { label: "Close" }, on: { click: () => dialog.close() } }, icon("close")),
     ),
-    createBtn,
-    createMsg,
+    h("div", { class: "dialog-body" }, h("section", { class: "dialog-section" }, createForm), h("section", { class: "dialog-section" }, joinForm)),
   );
+  dialog.addEventListener("close", () => dialog.remove());
+  // A click on the backdrop lands on the dialog element itself.
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+  label.focus();
+}
 
-  const importForm = importIdentityForm(ctx, false);
+// ------------------------------------------------------------- onboarding
 
+/**
+ * Setting up this browser, one step per screen: 1) new or returning,
+ * 2) protect the new identity with a backup passphrase (or import a backup),
+ * 3) ready, with the backup to save.
+ */
+function onboarding(ctx: AppContext, pendingRoom: string | null): HTMLElement {
+  const steps = h("ol", { class: "steps", aria: { label: "Setup progress" } });
+  const card = h("section", { class: "wizard-card" });
+
+  function show(step: number, second: string, ...children: Kid[]): void {
+    const labels = ["Get started", second, "Ready"];
+    replace(
+      steps,
+      ...labels.map((label, i) =>
+        h(
+          "li",
+          { class: i + 1 < step ? "done" : i + 1 === step ? "current" : "", aria: i + 1 === step ? { current: "step" } : undefined },
+          h("span", { class: "dot", aria: { hidden: "true" } }, i + 1 < step ? "✓" : String(i + 1)),
+          h("span", null, label),
+        ),
+      ),
+    );
+    replace(card, ...children);
+    (card.querySelector("h1") as HTMLElement | null)?.focus();
+  }
+
+  const welcome = (): void =>
+    show(
+      1,
+      "Protect it",
+      h("h1", { tabindex: -1 }, "Set up this browser"),
+      h("p", { class: "lead" }, "Your identity is a key pair made and kept in this browser. There is no account, email or phone number."),
+      pendingRoom
+        ? h("p", { class: "notice" }, "You opened a link to a room. First create or import your identity; then you will see what to send to the room's admin.")
+        : null,
+      h(
+        "div",
+        { class: "choices" },
+        h("button", { type: "button", class: "choice", on: { click: () => protect() } }, h("strong", null, "I'm new"), h("span", null, "Create a new identity in this browser.")),
+        h("button", { type: "button", class: "choice", on: { click: () => restore() } }, h("strong", null, "I have a backup"), h("span", null, "Use an identity you saved from this app.")),
+      ),
+    );
+
+  function protect(): void {
+    const pass = h("input", { type: "password", autocomplete: "new-password", minlength: MIN_PASSPHRASE });
+    const pass2 = h("input", { type: "password", autocomplete: "new-password" });
+    const noBackup = h("input", { type: "checkbox", id: "no-backup" });
+    const createMsg = h("div", { aria: { live: "polite" } });
+    const createBtn = h("button", { type: "submit", class: "primary" }, "Create my identity");
+    noBackup.addEventListener("change", () => {
+      pass.disabled = pass2.disabled = noBackup.checked;
+    });
+    const form = h(
+      "form",
+      {
+        on: {
+          submit: async (event) => {
+            event.preventDefault();
+            let passphrase: string | null = null;
+            if (!noBackup.checked) {
+              const problem = checkNewPassphrase(pass.value, pass2.value);
+              if (problem) {
+                replace(createMsg, h("p", { class: "error", role: "alert" }, problem));
+                pass.focus();
+                return;
+              }
+              passphrase = pass.value;
+            }
+            createBtn.disabled = true;
+            replace(createMsg, h("p", null, passphrase ? "Creating your identity and encrypting its backup (a few seconds)…" : "Creating your identity…"));
+            try {
+              const stored = await createIdentity(passphrase);
+              passphrase = null;
+              pass.value = pass2.value = "";
+              await adopt(ctx, stored);
+              ctx.announce("Identity created.");
+              await ready(stored, false);
+            } catch (error) {
+              replace(createMsg, h("p", { class: "error", role: "alert" }, `Failed: ${(error as Error).message}`));
+              createBtn.disabled = false;
+            }
+          },
+        },
+      },
+      h(
+        "p",
+        null,
+        "Your identity is a key pair made in this browser. The private keys are stored so that not even this page's own code can read them out again. That means a backup can only be made now, while they are being created.",
+      ),
+      field("Backup passphrase", pass, `At least ${MIN_PASSPHRASE} characters. It encrypts the backup; nobody can recover it for you.`),
+      field("Repeat passphrase", pass2),
+      h(
+        "div",
+        { class: "field check" },
+        noBackup,
+        h("label", { for: "no-backup" }, "No backup. I understand this identity can then never be exported or moved, and is lost if this browser's data is cleared."),
+      ),
+      createMsg,
+      h("div", { class: "wizard-actions" }, h("button", { type: "button", on: { click: welcome } }, "Back"), createBtn),
+    );
+    show(2, "Protect it", h("h1", { tabindex: -1 }, "Protect your identity"), form);
+  }
+
+  function restore(): void {
+    show(
+      2,
+      "Import",
+      h("h1", { tabindex: -1 }, "Import your backup"),
+      importIdentityForm(ctx, false, (stored) => void ready(stored, true)),
+      h("div", { class: "wizard-actions" }, h("button", { type: "button", on: { click: welcome } }, "Back"), h("span")),
+    );
+  }
+
+  async function ready(stored: StoredIdentity, imported: boolean): Promise<void> {
+    await ctx.names.ensure([stored.identity.id]);
+    const go = (): void => (pendingRoom ? ctx.rerender() : ctx.navigate("#/"));
+    show(
+      3,
+      imported ? "Import" : "Protect it",
+      h("div", { class: "ready-mark", aria: { hidden: "true" } }, "✓"),
+      h("h1", { tabindex: -1 }, imported ? "Welcome back" : "Your identity is ready"),
+      h(
+        "p",
+        null,
+        "Your fingerprint is ",
+        h("strong", { class: "mono fp" }, ctx.names.fingerprintOf(stored.identity.id)),
+        ". People you chat with use it to recognise your key.",
+      ),
+      !imported && stored.backup
+        ? h(
+            "div",
+            { class: "notice", role: "status" },
+            h("p", null, h("strong", null, "Save your backup now, "), "somewhere other than this browser. It is the only way to move this identity or get it back."),
+            backupButtons(ctx, stored),
+            h("p", { class: "hint" }, "Without the passphrase the backup is useless, and with a weak passphrase it can be guessed. Keep both safe and separate. You can also save it later from Key, backup & settings."),
+          )
+        : null,
+      !imported && !stored.backup
+        ? h("p", { class: "warn" }, "This identity has no backup and cannot get one. If this browser's data is cleared, you lose it.")
+        : null,
+      h("div", { class: "wizard-actions" }, h("span"), h("button", { type: "button", class: "primary", on: { click: go } }, pendingRoom ? "Continue to the room" : "Start chatting")),
+    );
+  }
+
+  welcome();
   return h(
     "div",
-    { class: "onboarding" },
-    h("h1", null, "Set up this browser"),
-    pendingRoom
-      ? h("p", { class: "notice" }, "You opened a link to a room. First create or import your identity; then you will see what to send to the room's admin.")
-      : null,
-    h("section", { class: "card" }, createForm),
-    h("section", { class: "card" }, importForm),
-    limitsSection(),
+    { class: "wizard" },
+    h(
+      "div",
+      { class: "wizard-brand" },
+      h("span", { class: "logo big", aria: { hidden: "true" } }),
+      h("span", { class: "brand-name" }, "claudelaborate"),
+      h("p", null, "End-to-end encrypted group chat"),
+    ),
+    steps,
+    card,
+    h(
+      "div",
+      { class: "wizard-foot" },
+      h("p", null, TRUST_TEXT),
+      h("details", null, h("summary", null, "What this app cannot protect you from"), limitsSection()),
+    ),
+  );
+}
+
+/** Save and copy buttons for the encrypted backup. */
+function backupButtons(ctx: AppContext, stored: StoredIdentity): HTMLElement {
+  const text = backupText(stored.backup!);
+  const result = h("span", { role: "status", class: "copy-result" });
+  return h(
+    "p",
+    { class: "row" },
+    h("button", { type: "button", on: { click: () => download(`claudelaborate-backup-${ctx.names.fingerprintOf(stored.identity.id)}.txt`, text + "\n") } }, "Save backup file"),
+    h(
+      "button",
+      {
+        type: "button",
+        on: {
+          click: async () => {
+            result.textContent = (await copyText(text)) ? "Backup copied." : "Copy failed.";
+          },
+        },
+      },
+      "Copy backup text",
+    ),
+    result,
   );
 }
 
@@ -285,7 +613,7 @@ async function adopt(ctx: AppContext, stored: StoredIdentity): Promise<void> {
   await requestPersistence();
 }
 
-function importIdentityForm(ctx: AppContext, replacing: boolean): HTMLElement {
+function importIdentityForm(ctx: AppContext, replacing: boolean, onDone?: (stored: StoredIdentity) => void): HTMLElement {
   const text = h("textarea", { rows: 4, spellcheck: false, class: "mono", autocomplete: "off" });
   const file = h("input", { type: "file" });
   const pass = h("input", { type: "password", autocomplete: "current-password" });
@@ -325,7 +653,8 @@ function importIdentityForm(ctx: AppContext, replacing: boolean): HTMLElement {
             await adopt(ctx, stored);
             text.value = "";
             ctx.announce("Identity imported.");
-            ctx.navigate("#/");
+            if (onDone) onDone(stored);
+            else ctx.navigate("#/");
           } catch (error) {
             const code = (error as { code?: string }).code;
             const message = code === "bad_passphrase" ? "Wrong passphrase, or the backup was altered." : code === "bad_backup" ? `Not a valid backup: ${(error as Error).message}` : (error as Error).message;
@@ -335,7 +664,7 @@ function importIdentityForm(ctx: AppContext, replacing: boolean): HTMLElement {
         },
       },
     },
-    h("h2", null, replacing ? "Replace with a backup" : "Import a backup"),
+    onDone ? null : h("h2", null, replacing ? "Replace with a backup" : "Import a backup"),
     replacing
       ? h(
           "p",
@@ -353,76 +682,15 @@ function importIdentityForm(ctx: AppContext, replacing: boolean): HTMLElement {
 
 // ------------------------------------------------------------------- home
 
-async function home(ctx: AppContext): Promise<HTMLElement> {
-  const rooms = await ctx.app.getRooms();
-  const label = h("input", { type: "text", maxlength: MAX_LABEL, autocomplete: "off" });
-  const joinInput = h("input", { type: "text", autocomplete: "off", spellcheck: false });
-  const joinMsg = h("div", { aria: { live: "polite" } });
-  const createForm = h(
-    "form",
-    {
-      on: {
-        submit: async (event) => {
-          event.preventDefault();
-          const room = newRoomId();
-          await ctx.app.putRoom({ room, label: label.value, addedAt: Date.now(), status: "creating", lastOpenedAt: Date.now() });
-          ctx.navigate(roomHash(room));
-        },
-      },
-    },
-    h("h2", null, "Create a room"),
-    field("Name (optional, only on this device)", label),
-    h("button", { type: "submit", class: "primary" }, "Create room"),
-  );
-  const joinForm = h(
-    "form",
-    {
-      on: {
-        submit: (event) => {
-          event.preventDefault();
-          const parsed = parseJoinInput(joinInput.value, ctx.serverUrl);
-          if ("error" in parsed) {
-            replace(joinMsg, h("p", { class: "error", role: "alert" }, parsed.error));
-            return;
-          }
-          ctx.navigate(roomHash(parsed.room, parsed.genesis));
-        },
-      },
-    },
-    h("h2", null, "Open a room link"),
-    field("Room link", joinInput, "Paste a link someone sent you. Opening it in the browser works too."),
-    h("button", { type: "submit" }, "Open"),
-    joinMsg,
-  );
-
-  const list =
-    rooms.length === 0
-      ? h("p", null, "No rooms yet.")
-      : h(
-          "ul",
-          { class: "rooms" },
-          ...rooms.map((r) =>
-            h(
-              "li",
-              null,
-              h("a", { href: roomHash(r.room, r.genesis ?? null), dir: "auto" }, r.label || `Room ${r.room.slice(0, 8)}…`),
-              " ",
-              h("span", { class: "tag" }, r.status === "pending" ? "waiting to be added" : r.status === "creating" ? "being created" : r.status === "removed" ? "removed" : "member"),
-              h("span", { class: "small" }, ` opened ${formatTime(r.lastOpenedAt)}`),
-            ),
-          ),
-        );
-  const noBackupWarning = ctx.stored && !ctx.stored.backup ? h("p", { class: "warn" }, "This identity has no backup and cannot get one. If this browser's data is cleared, you lose it.") : null;
-
+function home(ctx: AppContext): HTMLElement {
   return h(
     "div",
-    { class: "home" },
-    h("h1", null, "Your rooms"),
-    h("p", null, "You are ", h("strong", { class: "mono fp" }, ctx.names.fingerprintOf(ctx.stored!.identity.id)), ". ", h("a", { href: "#/settings" }, "Your key and backup")),
-    noBackupWarning,
-    list,
-    h("section", { class: "card" }, createForm),
-    h("section", { class: "card" }, joinForm),
+    { class: "empty-state" },
+    h("span", { class: "logo big", aria: { hidden: "true" } }),
+    h("h1", { tabindex: -1 }, "Pick a chat"),
+    h("p", null, "Choose a chat on the left, or start a new one. Messages are encrypted in this browser before they are sent."),
+    ctx.stored && !ctx.stored.backup ? h("p", { class: "warn" }, "This identity has no backup and cannot get one. If this browser's data is cleared, you lose it.") : null,
+    h("button", { type: "button", class: "primary", on: { click: () => openNewChat(ctx) } }, icon("plus"), "New chat"),
   );
 }
 
@@ -430,8 +698,6 @@ async function home(ctx: AppContext): Promise<HTMLElement> {
 
 async function settings(ctx: AppContext): Promise<HTMLElement> {
   const stored = ctx.stored!;
-  const justCreated = showBackupNotice;
-  showBackupNotice = false;
   const sections: HTMLElement[] = [];
 
   sections.push(
@@ -447,33 +713,13 @@ async function settings(ctx: AppContext): Promise<HTMLElement> {
   // Backup.
   const backupBox = h("section", { class: "card" }, h("h2", null, "Backup"));
   if (stored.backup) {
-    const text = backupText(stored.backup);
-    const result = h("span", { role: "status", class: "copy-result" });
     backupBox.append(
-      justCreated ? h("p", { class: "notice", role: "status" }, "Identity created. Save your backup now, somewhere other than this browser.") : "",
       h(
         "p",
         null,
         "Your backup is encrypted with your passphrase. It was made when your private keys last existed as bytes (when the identity was created or imported); this page cannot read them out of the browser again.",
       ),
-      h(
-        "p",
-        { class: "row" },
-        h("button", { type: "button", on: { click: () => download(`claudelaborate-backup-${ctx.names.fingerprintOf(stored.identity.id)}.txt`, text + "\n") } }, "Save backup file"),
-        h(
-          "button",
-          {
-            type: "button",
-            on: {
-              click: async () => {
-                result.textContent = (await copyText(text)) ? "Backup copied." : "Copy failed.";
-              },
-            },
-          },
-          "Copy backup text",
-        ),
-        result,
-      ),
+      backupButtons(ctx, stored),
       h("p", { class: "hint" }, "Without the passphrase the backup is useless, and with a weak passphrase it can be guessed. Keep both safe and separate."),
       passphraseTools(ctx, stored),
     );
@@ -636,7 +882,7 @@ async function settings(ctx: AppContext): Promise<HTMLElement> {
   );
 
   sections.push(limitsSection());
-  return h("div", { class: "settings" }, h("h1", null, "Key, backup & settings"), ...sections);
+  return page("Key, backup & settings", ...sections);
 }
 
 function passphraseTools(ctx: AppContext, stored: StoredIdentity): HTMLElement {

@@ -5,7 +5,8 @@ import { RoomController } from "./controller.js";
 import { copyText, field, formatTime, h, replace } from "./dom.js";
 import { agentInvite, roomLink } from "./links.js";
 import { type BundleInfo, describeBundle } from "./names.js";
-import { arrange, describeMembership, describeRejection, type NoKeyRun, roleName, type TimelineItem } from "./timeline.js";
+import { arrange, describeMembership, describeRejection, type MessageItem, type NoKeyRun, roleName, type TimelineItem } from "./timeline.js";
+import { avatar, colourIndex, dayLabel, icon, initials, personInitials, roomDisplayName } from "./ui.js";
 import { identityDetails, nicknameEditor, ownKeyCard } from "./widgets.js";
 
 const PHASE_TEXT: Record<string, string> = {
@@ -20,6 +21,11 @@ const PHASE_TEXT: Record<string, string> = {
   failed: "Stopped",
   closed: "Closed",
 };
+
+/** Consecutive messages from one sender within this time are grouped under one name. */
+const GROUP_MS = 5 * 60_000;
+
+type InfoTab = "members" | "add" | "link";
 
 export interface RoomView {
   element: HTMLElement;
@@ -40,130 +46,205 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
   // The link gains the room's genesis hash as soon as the log is verified (straight away for a room joined by link).
   const currentLink = (): string => roomLink(ctx.serverUrl, record.room, controller.genesis);
   const linkText = h("span", { class: "mono break" }, currentLink());
+  const roomName = (): string => roomDisplayName(record);
 
-  // ---- static skeleton
-  const heading = h("h1", { tabindex: -1, dir: "auto" }, record.label || "Room");
+  // ---- header
+  const heading = h("h1", { tabindex: -1, dir: "auto" }, roomName());
+  const avatarSlot = h("span", null, avatar(initials(record.label || "#"), record.room));
   const phaseEl = h("span", { class: "phase" });
+  const membersSep = h("span", { aria: { hidden: "true" } }, " · ");
+  const membersButton = h("button", { type: "button", class: "linklike", on: { click: () => openInfo("members") } });
+  const header = h(
+    "header",
+    { class: "room-head" },
+    h("a", { href: "#/", class: "button icon-btn back-btn", aria: { label: "Back to chats" } }, icon("back")),
+    h("div", { class: "room-title" }, avatarSlot, h("div", { class: "room-title-text" }, heading, h("span", { class: "room-sub" }, phaseEl, membersSep, membersButton))),
+    h("button", { type: "button", class: "icon-btn", title: "Room info", aria: { label: "Room info: members, adding people, room link" }, on: { click: () => openInfo() } }, icon("info")),
+  );
+
+  // ---- conversation
   const statusPanel = h("div", { class: "room-status" });
   const timeline = h("ol", { class: "timeline", aria: { label: "Conversation" } });
-  const timelineWrap = h("section", { class: "timeline-wrap", aria: { label: "Messages" } }, timeline);
-  const messageInput = h("textarea", { rows: 2, maxlength: 20_000, placeholder: "Write a message", dir: "auto" });
-  const sendButton = h("button", { type: "submit" }, "Send");
-  const composerNote = h("p", { class: "hint", id: "composer-note" });
+  const timelineWrap = h("section", { class: "timeline-wrap", aria: { label: "Messages" } }, statusPanel, timeline);
+
+  // ---- composer
+  const messageInput = h("textarea", { rows: 1, maxlength: 20_000, placeholder: "Write a message…", dir: "auto" });
+  // The app's own two-bubble mark: clay when there is something to send, grey otherwise.
+  const sendButton = h("button", { type: "submit", class: "send-btn", title: "Send (Enter)", aria: { label: "Send" } }, icon("send"));
+  const composerNote = h("p", { class: "composer-note", id: "composer-note" });
   messageInput.setAttribute("aria-describedby", "composer-note");
+  messageInput.id = "msg-input";
   const composer = h(
     "form",
     { class: "composer", on: { submit: (event) => (event.preventDefault(), void send()) } },
-    h("label", { for: "msg-input", class: "visually-hidden" }, "Message"),
-    messageInput,
-    sendButton,
-    composerNote,
+    h("div", { class: "composer-box" }, h("label", { for: "msg-input", class: "visually-hidden" }, "Message"), messageInput, sendButton),
   );
-  messageInput.id = "msg-input";
+  const composerWrap = h("div", { class: "composer-wrap" }, composer, composerNote);
+  const fitInput = (): void => {
+    messageInput.style.height = "auto";
+    messageInput.style.height = `${messageInput.scrollHeight + 2}px`;
+  };
+  messageInput.addEventListener("input", () => {
+    fitInput();
+    refreshSend();
+  });
   messageInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       void send();
     }
   });
-  const memberList = h("ul", { class: "members" });
-  const addSection = h("section", { class: "add-member", hidden: true });
-  const membersPanel = h(
-    "details",
-    { class: "panel" },
-    h("summary", null, "Members and adding people"),
-    h("p", { class: "hint" }, "Taken from the membership log as verified by this browser, not from the server's say-so."),
-    memberList,
-    addSection,
-  );
 
-  // Room details: local label and link.
+  // ---- room info pop-up: members, adding people, link and local name
+  const memberList = h("ul", { class: "members" });
+  const addSection = h("div", { class: "add-member" });
   const labelInput = h("input", { type: "text", maxlength: MAX_LABEL, value: record.label, autocomplete: "off" });
   const linkResult = h("span", { role: "status", class: "copy-result" });
-  const detailsPanel = h(
-    "details",
-    { class: "panel" },
-    h("summary", null, "Room link and local name"),
-    h("p", null, "Room link: ", linkText),
+  const linkPanel = h(
+    "div",
+    null,
     h(
-      "p",
-      { class: "row" },
+      "section",
+      { class: "dialog-section" },
+      h("h3", null, "Room link"),
+      h("p", null, linkText),
       h(
-        "button",
-        {
-          type: "button",
-          on: {
-            click: async () => {
-              linkResult.textContent = (await copyText(currentLink())) ? "Link copied." : "Copy failed; select the link above.";
+        "p",
+        { class: "row" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: "primary",
+            on: {
+              click: async () => {
+                linkResult.textContent = (await copyText(currentLink())) ? "Link copied." : "Copy failed; select the link above.";
+              },
             },
           },
-        },
-        "Copy room link",
+          "Copy room link",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            on: {
+              click: async () => {
+                if (!controller.genesis) {
+                  linkResult.textContent = "The room is not ready yet; try again in a moment.";
+                  return;
+                }
+                const text = agentInvite(ctx.serverUrl, record.room, controller.genesis);
+                linkResult.textContent = (await copyText(text)) ? "Invite for an AI agent copied." : "Copy failed.";
+              },
+            },
+          },
+          "Copy invite for an AI agent",
+        ),
+        linkResult,
       ),
       h(
-        "button",
+        "p",
+        { class: "hint" },
+        "The invite for an AI agent is the room link with a short note for the agent: what the link is, where its instructions are, and that it must brief the person it works for and get their consent before joining, because the members of a room are anonymous to it. The agent still has to be added by an admin, like anyone else.",
+      ),
+      h("p", { class: "hint" }, "The link holds this server's address, the room ID and a fingerprint of the room's first entry, never a key. The fingerprint lets the person who opens it check that the server shows them this room and not another. Anyone with the link can ask to join; only an admin can add them."),
+      record.joinedUnpinned
+        ? h(
+            "p",
+            { class: "warn" },
+            "You joined this room from a link without that fingerprint, so this app could not check that the server showed you the room your contact meant. Compare the member list with them over another channel.",
+          )
+        : null,
+    ),
+    h(
+      "section",
+      { class: "dialog-section" },
+      h("h3", null, "Local name"),
+      h(
+        "form",
         {
-          type: "button",
+          class: "inline-form",
           on: {
-            click: async () => {
-              if (!controller.genesis) {
-                linkResult.textContent = "The room is not ready yet; try again in a moment.";
-                return;
+            submit: async (event) => {
+              event.preventDefault();
+              const next = await ctx.app.updateRoom(record.room, { label: labelInput.value });
+              if (next) {
+                record.label = next.label;
+                heading.textContent = roomName();
+                replace(avatarSlot, avatar(initials(record.label || "#"), record.room));
+                ctx.refreshSidebar();
+                ctx.announce("Room name saved on this device.");
               }
-              const text = agentInvite(ctx.serverUrl, record.room, controller.genesis);
-              linkResult.textContent = (await copyText(text)) ? "Invite for an AI agent copied." : "Copy failed.";
             },
           },
         },
-        "Copy invite for an AI agent",
+        field("Name for this room", labelInput, "Only stored in this browser. Rooms have no names in the protocol."),
+        h("button", { type: "submit" }, "Save name"),
       ),
-      linkResult,
-    ),
-    h(
-      "p",
-      { class: "hint" },
-      "The invite for an AI agent is the room link with a short note for the agent: what the link is, where its instructions are, and that it must brief the person it works for and get their consent before joining, because the members of a room are anonymous to it. The agent still has to be added by an admin, like anyone else.",
-    ),
-    h("p", { class: "hint" }, "The link holds this server's address, the room ID and a fingerprint of the room's first entry, never a key. The fingerprint lets the person who opens it check that the server shows them this room and not another. Anyone with the link can ask to join; only an admin can add them."),
-    record.joinedUnpinned
-      ? h(
-          "p",
-          { class: "warn" },
-          "You joined this room from a link without that fingerprint, so this app could not check that the server showed you the room your contact meant. Compare the member list with them over another channel.",
-        )
-      : null,
-    h(
-      "form",
-      {
-        class: "inline-form",
-        on: {
-          submit: async (event) => {
-            event.preventDefault();
-            const next = await ctx.app.updateRoom(record.room, { label: labelInput.value });
-            if (next) {
-              record.label = next.label;
-              heading.textContent = next.label || "Room";
-              ctx.announce("Room name saved on this device.");
-            }
-          },
-        },
-      },
-      field("Local name for this room", labelInput, "Only stored in this browser. Rooms have no names in the protocol."),
-      h("button", { type: "submit" }, "Save name"),
+      h("p", { class: "small mono break" }, `Room ID ${record.room}`),
     ),
   );
 
-  const element = h(
-    "div",
-    { class: "room" },
-    h("div", { class: "room-head" }, heading, phaseEl),
-    h("p", { class: "mono small break" }, `Room ${record.room}`),
-    statusPanel,
-    timelineWrap,
-    composer,
-    membersPanel,
-    detailsPanel,
+  const tabs: Record<InfoTab, { button: HTMLButtonElement; panel: HTMLElement }> = {
+    members: {
+      button: h("button", { type: "button", role: "tab", id: "tab-members" }, "Members"),
+      panel: h("div", null, h("p", { class: "hint" }, "Taken from the membership log as verified by this browser, not from the server's say-so."), memberList),
+    },
+    add: { button: h("button", { type: "button", role: "tab", id: "tab-add" }, "Add someone"), panel: addSection },
+    link: { button: h("button", { type: "button", role: "tab", id: "tab-link" }, "Link & name"), panel: linkPanel },
+  };
+  let currentTab: InfoTab = "members";
+  function selectTab(tab: InfoTab): void {
+    if (tabs[tab].button.hidden) tab = "members";
+    currentTab = tab;
+    for (const [name, { button, panel }] of Object.entries(tabs) as [InfoTab, (typeof tabs)[InfoTab]][]) {
+      const selected = name === tab;
+      button.setAttribute("aria-selected", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      panel.hidden = !selected;
+    }
+  }
+  for (const [name, { button, panel }] of Object.entries(tabs) as [InfoTab, (typeof tabs)[InfoTab]][]) {
+    panel.setAttribute("role", "tabpanel");
+    panel.id = `panel-${name}`;
+    panel.setAttribute("aria-labelledby", button.id);
+    button.setAttribute("aria-controls", panel.id);
+    button.addEventListener("click", () => selectTab(name));
+  }
+  const tabList = h("div", { class: "tabs", role: "tablist", aria: { label: "Room info" } }, tabs.members.button, tabs.add.button, tabs.link.button);
+  // Arrow keys move between tabs, as in any tab list.
+  tabList.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    const order = (Object.keys(tabs) as InfoTab[]).filter((name) => !tabs[name].button.hidden);
+    const next = order[(order.indexOf(currentTab) + (event.key === "ArrowRight" ? 1 : order.length - 1)) % order.length];
+    selectTab(next);
+    tabs[next].button.focus();
+  });
+  const infoDialog = h(
+    "dialog",
+    { class: "dialog", aria: { labelledby: "room-info-title" } },
+    h(
+      "div",
+      { class: "dialog-head" },
+      h("h2", { id: "room-info-title" }, "Room info"),
+      h("button", { type: "button", class: "icon-btn", aria: { label: "Close" }, on: { click: () => infoDialog.close() } }, icon("close")),
+    ),
+    tabList,
+    h("div", { class: "dialog-body" }, tabs.members.panel, tabs.add.panel, tabs.link.panel),
   );
+  // A click on the backdrop lands on the dialog element itself.
+  infoDialog.addEventListener("click", (event) => {
+    if (event.target === infoDialog) infoDialog.close();
+  });
+  function openInfo(tab: InfoTab = currentTab): void {
+    selectTab(tab);
+    if (!infoDialog.open) infoDialog.showModal();
+    tabs[currentTab].button.focus();
+  }
+  selectTab("members");
+
+  const element = h("div", { class: "room" }, header, timelineWrap, composerWrap, infoDialog);
 
   // ---- add member flow
   let pending: BundleInfo | null = null;
@@ -173,11 +254,11 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
   const checkForm = h(
     "form",
     { on: { submit: (event) => (event.preventDefault(), void checkBundle()) } },
-    h("h2", null, "Add someone"),
+    h("h3", null, "Add someone"),
     field("Their key (paste what they sent you)", bundleInput, "The 184-character key their app shows under “My key”."),
-    h("button", { type: "submit" }, "Check key"),
+    h("button", { type: "submit", class: "primary" }, "Check key"),
   );
-  replace(addSection, checkForm, checkResult);
+  replace(addSection, h("section", { class: "dialog-section" }, checkForm, checkResult));
 
   async function checkBundle(): Promise<void> {
     pending = null;
@@ -258,6 +339,9 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
 
   // ---- sending
   let sending = false;
+  function refreshSend(): void {
+    sendButton.disabled = !(controller.canSend && !sending && messageInput.value.trim() !== "");
+  }
   async function send(): Promise<void> {
     const text = messageInput.value;
     if (!text.trim() || sending || !controller.canSend) return;
@@ -266,6 +350,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     try {
       await controller.sendText(text);
       messageInput.value = "";
+      fitInput();
     } catch (error) {
       ctx.announce(`Not sent: ${(error as Error).message}`);
     } finally {
@@ -307,23 +392,30 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     return [...ids].filter((id) => id.length === 43);
   }
 
+  let lastPhase = "";
   function update(): void {
     phaseEl.textContent = PHASE_TEXT[controller.phase] ?? controller.phase;
     phaseEl.className = `phase phase-${controller.phase}`;
+    const count = controller.members.size;
+    membersButton.textContent = `${count} member${count === 1 ? "" : "s"}`;
+    membersButton.hidden = membersSep.hidden = count === 0;
     renderStatus();
     renderTimeline();
     renderMembers();
-    const canSend = controller.canSend && !sending;
-    sendButton.disabled = !canSend;
+    refreshSend();
     messageInput.disabled = controller.phase !== "ready";
-    composer.hidden = controller.phase === "waiting" || controller.phase === "locked";
-    composerNote.textContent =
-      controller.phase !== "ready"
-        ? "You can send once connected."
-        : !controller.canSend
-          ? "No verified room key for the current epoch yet; you cannot send."
-          : "Enter sends, Shift+Enter adds a line. Encrypted in this browser before it is sent.";
-    addSection.hidden = !(controller.phase === "ready" && controller.isAdmin);
+    composerWrap.hidden = controller.phase === "waiting" || controller.phase === "locked";
+    const problem =
+      controller.phase !== "ready" ? "You can send once connected." : !controller.canSend ? "No verified room key for the current epoch yet; you cannot send." : null;
+    composerNote.textContent = problem ?? "Enter sends, Shift+Enter adds a line. Encrypted in this browser before it is sent.";
+    composerNote.classList.toggle("visually-hidden", problem === null);
+    tabs.add.button.hidden = !(controller.phase === "ready" && controller.isAdmin);
+    if (tabs.add.button.hidden && currentTab === "add") selectTab("members");
+    if (controller.phase !== lastPhase) {
+      lastPhase = controller.phase;
+      // The room's status in the chat list (created, joined, removed) may have changed.
+      ctx.refreshSidebar();
+    }
   }
 
   let statusKey = "";
@@ -393,7 +485,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
       parts.push(
         h(
           "p",
-          { class: "ok" },
+          { class: "ok notice" },
           "You have been added",
           controller.addedBy ? ` by ${names.label(controller.addedBy)}` : "",
           ". Check that this is someone you expected.",
@@ -406,57 +498,77 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     replace(statusPanel, ...parts);
   }
 
-  function senderBlock(id: string): HTMLElement {
-    const nick = names.nickname(id);
+  const personAvatar = (id: string): HTMLElement => avatar(personInitials(names.nickname(id), names.fingerprintOf(id)), id, "sm");
+  const messageTime = (item: MessageItem): number => item.serverTime || item.sentAt;
+  const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+  function renderMessage(item: MessageItem, continued: boolean): HTMLElement {
+    const name = item.own ? "You" : names.label(item.sender);
+    const nick = names.nickname(item.sender);
+    const body = !item.supported
+      ? h("p", { class: "unsupported" }, `Unsupported message kind 0x${item.kind.toString(16).padStart(2, "0")} (${item.bodyLength} bytes). This app cannot display it.`)
+      : item.kind === Kind.JSON
+        ? h("div", null, h("span", { class: "tag" }, "JSON"), h("pre", { class: "body", dir: "auto" }, item.text ?? ""))
+        : h("p", { class: "body", dir: "auto" }, item.text ?? "");
+    const showName = !item.own && !continued;
+    const bubble = h(
+      "div",
+      { class: "bubble" },
+      showName
+        ? h(
+            "span",
+            { class: `sender c-${colourIndex(item.sender)}` },
+            h("span", { dir: "auto" }, name),
+            nick ? h("span", { class: "mono" }, ` ${names.fingerprintOf(item.sender)}`) : null,
+          )
+        : h("span", { class: "visually-hidden" }, `${name}: `),
+      item.parentMissing ? h("p", { class: "warn" }, "Messages may be missing before this one: it follows a message this browser never received.") : null,
+      body,
+      h("span", { class: "time", title: `sender's clock: ${new Date(item.sentAt).toISOString()}` }, clock(messageTime(item))),
+    );
     return h(
-      "span",
-      { class: "sender" },
-      h("strong", { dir: "auto" }, names.label(id)),
-      nick && id !== stored.identity.id ? h("span", { class: "mono small" }, ` ${names.fingerprintOf(id)}`) : null,
+      "li",
+      { class: `msg${item.own ? " own" : ""}${continued ? " cont" : ""}` },
+      item.own ? null : h("span", { class: "av-slot" }, continued ? null : personAvatar(item.sender)),
+      bubble,
     );
   }
 
-  function renderItem(item: TimelineItem | NoKeyRun): HTMLElement {
+  function renderItem(item: TimelineItem | NoKeyRun, continued: boolean): HTMLElement {
     if (item.type === "no_key_run") {
       return h(
         "li",
         { class: "event" },
-        `${item.count} message${item.count === 1 ? "" : "s"} from epoch${item.epochs.length === 1 ? "" : "s"} ${item.epochs.join(", ")} cannot be read: they were sent before you were added and no key for them was shared with you.`,
+        h(
+          "span",
+          { class: "pill" },
+          `${item.count} message${item.count === 1 ? "" : "s"} from epoch${item.epochs.length === 1 ? "" : "s"} ${item.epochs.join(", ")} cannot be read: they were sent before you were added and no key for them was shared with you.`,
+        ),
       );
     }
     switch (item.type) {
-      case "message": {
-        const body =
-          !item.supported
-            ? h("p", { class: "unsupported" }, `Unsupported message kind 0x${item.kind.toString(16).padStart(2, "0")} (${item.bodyLength} bytes). This app cannot display it.`)
-            : item.kind === Kind.JSON
-              ? h("div", null, h("span", { class: "tag" }, "JSON"), h("pre", { class: "body", dir: "auto" }, item.text ?? ""))
-              : h("p", { class: "body", dir: "auto" }, item.text ?? "");
-        return h(
-          "li",
-          { class: item.own ? "msg own" : "msg" },
-          h("div", { class: "meta" }, senderBlock(item.sender), " ", h("time", { title: `sender's clock: ${new Date(item.sentAt).toISOString()}` }, formatTime(item.serverTime || item.sentAt))),
-          item.parentMissing ? h("p", { class: "warn small" }, "Messages may be missing before this one: it follows a message this browser never received.") : null,
-          body,
-        );
-      }
+      case "message":
+        return renderMessage(item, continued);
       case "rejected":
         return h(
           "li",
           { class: "rejected" },
-          h("strong", null, "Rejected message. "),
-          describeRejection(item.code),
-          item.claimedSender ? h("span", null, " Claimed sender (unverified): ", names.label(item.claimedSender), ".") : null,
-          h("span", { class: "mono small" }, ` [${item.code}${item.seq !== Number.MAX_SAFE_INTEGER ? `, #${item.seq}` : ""}]`),
+          h(
+            "div",
+            { class: "bubble" },
+            h("strong", null, "Rejected message. "),
+            describeRejection(item.code),
+            item.claimedSender ? h("span", null, " Claimed sender (unverified): ", names.label(item.claimedSender), ".") : null,
+            h("span", { class: "mono small" }, ` [${item.code}${item.seq !== Number.MAX_SAFE_INTEGER ? `, #${item.seq}` : ""}]`),
+          ),
         );
       case "membership":
-        return h("li", { class: "event" }, describeMembership(item, (id) => names.label(id)), h("span", { class: "small" }, ` Epoch ${item.epoch}.`));
+        return h("li", { class: "event" }, h("span", { class: "pill" }, describeMembership(item, (id) => names.label(id)), ` Epoch ${item.epoch}.`));
       case "key":
         return h(
           "li",
           { class: "rejected" },
-          h("strong", null, "Key problem. "),
-          `A room key for epoch ${item.epoch} was refused (${item.code}): messages of that epoch cannot be read.`,
+          h("div", { class: "bubble" }, h("strong", null, "Key problem. "), `A room key for epoch ${item.epoch} was refused (${item.code}): messages of that epoch cannot be read.`),
         );
     }
   }
@@ -464,9 +576,30 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
   function renderTimeline(): void {
     const nearBottom = timelineWrap.scrollHeight - timelineWrap.scrollTop - timelineWrap.clientHeight < 80;
     const arranged = arrange(controller.timeline);
-    replace(timeline, ...arranged.map(renderItem));
+    const nodes: HTMLElement[] = [];
+    let day = "";
+    let previous: MessageItem | null = null;
+    for (const item of arranged) {
+      if (item.type !== "message") {
+        // Only messages carry a send time; log entries are dated when this device saw them, so they start no new day.
+        nodes.push(renderItem(item, false));
+        previous = null;
+        continue;
+      }
+      const at = messageTime(item);
+      const itemDay = new Date(at).toDateString();
+      if (itemDay !== day) {
+        day = itemDay;
+        nodes.push(h("li", { class: "day" }, h("span", { class: "pill" }, dayLabel(at))));
+        previous = null;
+      }
+      const continued = previous !== null && previous.sender === item.sender && at - messageTime(previous) < GROUP_MS;
+      nodes.push(renderMessage(item, continued));
+      previous = item;
+    }
+    replace(timeline, ...nodes);
     if (arranged.length === 0) {
-      replace(timeline, h("li", { class: "event" }, controller.phase === "ready" ? "No messages yet." : "Nothing here yet."));
+      replace(timeline, h("li", { class: "event" }, h("span", { class: "pill" }, controller.phase === "ready" ? "No messages yet. Say hello!" : "Nothing here yet.")));
     }
     if (firstRender || nearBottom) timelineWrap.scrollTop = timelineWrap.scrollHeight;
     // Announce new live messages from others.
@@ -476,6 +609,14 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
       if (!firstRender && item.type === "message" && !item.own) ctx.announce(`New message from ${names.label(item.sender)}`);
     }
     firstRender = false;
+    // The newest message or membership change, for this room's line in the chat list.
+    for (let i = arranged.length - 1; i >= 0; i--) {
+      const item = arranged[i];
+      if (item.type === "message" || item.type === "membership") {
+        ctx.noteActivity(record.room, item);
+        break;
+      }
+    }
   }
 
   let membersKey = "";
@@ -492,6 +633,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     replace(
       memberList,
       ...members.map(([id, role]) => {
+        const isMe = id === stored.identity.id;
         const editorSlot = h("div");
         const editButton = h(
           "button",
@@ -510,7 +652,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
         );
         const adminSlot = h("div");
         const promoteButton =
-          canPromote && role !== Role.ADMIN && id !== stored.identity.id
+          canPromote && role !== Role.ADMIN && !isMe
             ? h(
                 "button",
                 {
@@ -539,7 +681,20 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
         return h(
           "li",
           null,
-          h("div", { class: "row" }, senderBlock(id), h("span", { class: "tag" }, roleName(role)), id === stored.identity.id ? null : editButton, promoteButton),
+          h(
+            "div",
+            { class: "member-row" },
+            personAvatar(id),
+            h(
+              "span",
+              { class: "member-name" },
+              h("strong", { dir: "auto" }, isMe ? "You" : (names.nickname(id) ?? names.label(id))),
+              isMe || names.nickname(id) ? h("span", { class: "mono" }, names.fingerprintOf(id)) : h("span", { class: "small" }, "No nickname yet"),
+            ),
+            h("span", { class: `tag${role === Role.ADMIN ? "" : " member"}` }, roleName(role)),
+            isMe ? null : editButton,
+            promoteButton,
+          ),
           identityDetails(ctx, id),
           editorSlot,
           adminSlot,
@@ -567,6 +722,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
     dispose() {
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisible);
+      if (infoDialog.open) infoDialog.close();
       controller.close();
     },
   };
