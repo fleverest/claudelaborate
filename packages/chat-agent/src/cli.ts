@@ -65,25 +65,64 @@ export function parseRoomLink(link: string): { server: string; room: string } {
   return { server: url.origin, room: match[1] };
 }
 
+const OPTIONS = {
+  home: { type: "string" },
+  key: { type: "string" },
+  server: { type: "string" },
+  room: { type: "string" },
+  link: { type: "string" },
+  "passphrase-env": { type: "string" },
+  force: { type: "boolean" },
+  admin: { type: "boolean" },
+  "share-history": { type: "boolean" },
+  "expect-id": { type: "string" },
+  history: { type: "boolean" },
+  json: { type: "boolean" },
+  help: { type: "boolean", short: "h" },
+} as const;
+
+/**
+ * Identity strings, room IDs, key bundles and message text may start with "-"
+ * (b64u uses "-" and "_"), and parseArgs would take such an argument for an
+ * option: `--expect-id -Xk3…` fails as ambiguous, `remove -Xk3…` as an unknown
+ * option. This rewrites argv so that only real options are read as options: a
+ * string option takes the next argument as its value (attached with "="), and
+ * every other argument is passed after "--" as a positional. Unknown `--words`
+ * stay options, so parseArgs still rejects a mistyped option.
+ */
+export function normalizeArgs(argv: string[]): string[] {
+  const spec = OPTIONS as Record<string, { type: string }>;
+  const isOption = (arg: string) => arg === "-h" || /^--[a-z][a-z-]*(=|$)/.test(arg);
+  const options: string[] = [];
+  const positionals: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (!isOption(arg)) {
+      positionals.push(arg);
+      continue;
+    }
+    const next = argv[i + 1];
+    const takesValue = !arg.includes("=") && spec[arg.slice(2)]?.type === "string";
+    // A value is taken even if it starts with "-", but not if it is itself an option (a forgotten value).
+    if (takesValue && next !== undefined && !(isOption(next) && spec[next.slice(2).split("=")[0]])) {
+      options.push(`${arg}=${next}`);
+      i++;
+    } else {
+      options.push(arg);
+    }
+  }
+  return [...options, "--", ...positionals];
+}
+
 export async function main(argv: string[], out: (line: string) => void = console.log): Promise<number> {
   const { values, positionals } = parseArgs({
-    args: argv,
+    args: normalizeArgs(argv),
     allowPositionals: true,
-    options: {
-      home: { type: "string" },
-      key: { type: "string" },
-      server: { type: "string" },
-      room: { type: "string" },
-      link: { type: "string" },
-      "passphrase-env": { type: "string" },
-      force: { type: "boolean" },
-      admin: { type: "boolean" },
-      "share-history": { type: "boolean" },
-      "expect-id": { type: "string" },
-      history: { type: "boolean" },
-      json: { type: "boolean" },
-      help: { type: "boolean", short: "h" },
-    },
+    options: OPTIONS,
   });
   const [command, ...rest] = positionals;
   if (!command || values.help) {

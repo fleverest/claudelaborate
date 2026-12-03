@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { formatRoomRef, newRoomId } from "chat-client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Agent, createKeyFile, FileStore, type IncomingMessage } from "../src/index.js";
-import { main } from "../src/cli.js";
+import { main, normalizeArgs } from "../src/cli.js";
+import { readPublicParts } from "../src/keyfile.js";
 import { type DevServer, startServer } from "./server.js";
 
 let server: DevServer;
@@ -245,6 +246,37 @@ describe("CLI", () => {
       ]),
     );
     await a.close();
+  });
+
+  it("takes ids, bundles and room ids that start with a dash as values, not options", async () => {
+    // About 1 in 64 random identities starts with "-" (b64u). Such a run used to fail to parse its arguments.
+    const dashId = `-${"A".repeat(42)}`;
+    const homeA = await mkdtemp(join(tmpdir(), "cli-dash-"));
+    const run = (args: string[]) => main(args, () => undefined);
+    await run(["init", "--home", homeA]);
+    const roomId = await (async () => {
+      const lines: string[] = [];
+      await main(["create-room", "--home", homeA, "--server", server.url], (l) => lines.push(l));
+      return lines.join("\n").match(/room: (\S+)/)![1];
+    })();
+    const common = ["--home", homeA, "--server", server.url, "--room", roomId];
+    // Each reaches the session (which refuses it on its merits) instead of failing in the argument parser.
+    await expect(run(["make-admin", dashId, ...common])).rejects.toMatchObject({ code: "not_a_member" });
+    await expect(run(["remove", dashId, ...common])).rejects.toMatchObject({ code: "not_a_member" });
+    const bundle = (await readPublicParts(join(homeA, "identity.json"))).bundle;
+    await expect(run(["add", Buffer.from(bundle).toString("base64url"), ...common, "--expect-id", dashId])).rejects.toThrow(
+      "the bundle is not for the expected identity",
+    );
+  });
+
+  it("normalizeArgs: only known options are options", async () => {
+    expect(normalizeArgs(["remove", "-abc", "--room", "-room", "--home=/h", "--json"])).toEqual(["--room=-room", "--home=/h", "--json", "--", "remove", "-abc"]);
+    expect(normalizeArgs(["send", "--expect-id", "--x-y", "-h"])).toEqual(["--expect-id=--x-y", "-h", "--", "send"]);
+    // A forgotten value is not filled with the next option, so parseArgs reports it.
+    expect(normalizeArgs(["add", "B", "--expect-id", "--room", "R"])).toEqual(["--expect-id", "--room=R", "--", "add", "B"]);
+    expect(normalizeArgs(["send", "--", "--room", "x"])).toEqual(["--", "send", "--room", "x"]);
+    // Mistyped options stay options and are still refused.
+    await expect(main(["send", "--rooom", "x"], () => undefined)).rejects.toMatchObject({ code: "ERR_PARSE_ARGS_UNKNOWN_OPTION" });
   });
 
   it("remove and leave", async () => {
