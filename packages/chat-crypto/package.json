@@ -11,11 +11,15 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist", "src"],
-  "engines": { "node": ">=20" },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "prepare": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.workers.json && tsc -p tsconfig.test.json",
     "test": "vitest run",
     "vectors": "node --experimental-strip-types scripts/generate-vectors.ts"
