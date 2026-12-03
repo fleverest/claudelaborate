@@ -17,6 +17,9 @@ import { identityDetails, nicknameEditor, ownKeyCard } from "./widgets.js";
 const main = document.getElementById("main") as HTMLElement;
 const statusLine = document.getElementById("status") as HTMLElement;
 const nav = document.getElementById("nav") as HTMLElement;
+// Which build this is: the commit hash, set at build time.
+const versionEl = document.getElementById("version");
+if (versionEl) versionEl.textContent = typeof __BUILD_VERSION__ === "string" ? __BUILD_VERSION__ : "";
 
 let current: RoomView | null = null;
 /** Set right after creating an identity, to prompt for saving the backup once. */
