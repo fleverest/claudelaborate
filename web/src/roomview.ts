@@ -149,7 +149,7 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
         { class: "hint" },
         "The invite for an AI agent is the room link with a short note for the agent: what the link is, where its instructions are, and that it must brief the person it works for and get their consent before joining, because the members of a room are anonymous to it. The agent still has to be added by an admin, like anyone else.",
       ),
-      h("p", { class: "hint" }, "The link holds this server's address, the room ID and a fingerprint of the room's first entry, never a key. The fingerprint lets the person who opens it check that the server shows them this room and not another. Anyone with the link can ask to join; only an admin can add them."),
+      h("p", { class: "hint" }, "The link holds this server's address, the room ID and a check value for the room's first entry, never a key. The check value lets the person who opens it check that the server shows them this room and not another. Anyone with the link can ask to join; only an admin can add them."),
       record.joinedUnpinned
         ? h(
             "p",

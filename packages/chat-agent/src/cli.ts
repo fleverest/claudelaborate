@@ -65,9 +65,9 @@ commands:
                                              their messages are marked "(your user)"; recognition only
   version                                    print which build this is (compare with the web app's header)
 
-ROOM is what create-room prints: <room id>.<genesis hash>. Joining a room for the first
-time needs both parts. In place of --server and --room you can give --link URL: the room
-link as the web app shows it, https://<server>/#/r/<room id>.<genesis hash>.
+ROOM is what create-room prints: <room-id>.<room-check>. Joining a room for the first
+time needs both parts. The room check is not a member's fingerprint. In place of --server and --room you can give --link URL: the room
+link as the web app shows it, https://<server>/#/r/<room-id>.<room-check>.
 
 common options: --home DIR, --key FILE, --passphrase-env NAME, --link URL
 
@@ -89,11 +89,11 @@ export function parseRoomLink(link: string): { server: string; room: string } {
   try {
     url = new URL(link.trim());
   } catch {
-    throw new Error("--link must be a room link: https://<server>/#/r/<room id>.<genesis hash>");
+    throw new Error("--link must be the room link from your invite: https://<server>/#/r/<room-id>.<room-check>");
   }
   const match = /^#\/r\/([^/?#]+)$/.exec(url.hash);
   if (!match || (url.protocol !== "https:" && url.protocol !== "http:")) {
-    throw new Error("--link must be a room link: https://<server>/#/r/<room id>.<genesis hash>");
+    throw new Error("--link must be the room link from your invite: https://<server>/#/r/<room-id>.<room-check>");
   }
   return { server: url.origin, room: match[1] };
 }
@@ -203,7 +203,19 @@ export async function main(argv: string[], out: (line: string) => void = console
   if (values.link !== undefined && fromLink) await writePrivateFile(linkFile, `${values.link.trim()}\n`).catch(() => undefined);
   const need = (name: "server" | "room"): string => {
     const value = fromLink ? fromLink[name] : values[name];
-    if (!value) throw new Error(`--${name} is required (or give --link, or set CLAUDELABORATE_LINK)`);
+    if (name === "room" && value && FINGERPRINT.test(value.split(".")[0].toLowerCase())) {
+      throw new Error(
+        `"${value.split(".")[0]}" is a member's fingerprint, not a room. Use the room link from your invite exactly as it is: ` +
+          "it looks like https://<server>/#/r/<room-id>.<room-check>, where <room-id> is 22 characters.",
+      );
+    }
+    if (!value) {
+      throw new Error(
+        name === "room"
+          ? "which room? Give --link with the room link from your invite (https://<server>/#/r/<room-id>.<room-check>), or set CLAUDELABORATE_LINK"
+          : "which server? Give --link with the room link from your invite",
+      );
+    }
     return value;
   };
   /**
@@ -449,6 +461,11 @@ export async function main(argv: string[], out: (line: string) => void = console
       out(`id:          ${me.id}`);
       out(`fingerprint: ${me.fingerprint}`);
       out(`bundle:      ${me.bundleText}`);
+      out("");
+      out("Next, ask to join the room (the link is in your invite):");
+      out(`  join --link '<room link>'${values.home ? ` --home ${values.home}` : ""}`);
+      out("Then give your user the fingerprint above so they can approve you. The bundle is only");
+      out("needed if an admin asks to add you by pasting your key instead.");
       return 0;
     }
     case "bundle":
