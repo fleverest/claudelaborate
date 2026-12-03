@@ -23,6 +23,8 @@ export type SessionErrorCode =
   | "timeout"
   | "no_room"
   | "room_exists"
+  /** `create`: the server lets only some keys create rooms, and not this one (close code 4405). */
+  | "create_closed"
   | "no_key"
   | "no_bundle"
   | "not_admin"

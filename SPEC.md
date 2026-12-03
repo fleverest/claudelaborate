@@ -308,7 +308,7 @@ Auth response, signed bytes:
 - A nonce is valid for 10 seconds and for one use.
 - `flags` puts the client's intent under its signature: the `create` field of the `auth` frame (§8.2) must agree with it, so nobody between client and room logic can turn a join into a creation.
 
-The handshake runs in-band on the WebSocket (§8.1). A socket gets one `auth` attempt per nonce. The server closes the socket with `4401` if the attempt fails or if any other frame arrives first, with `4403` if the key is not allowed in the room, with `4404` if the room does not exist and the client did not ask to create it, with `4410` if the room was created under an earlier version of this protocol, and with `4408` if no valid `auth` arrives within 10 seconds.
+The handshake runs in-band on the WebSocket (§8.1). A socket gets one `auth` attempt per nonce. The server closes the socket with `4401` if the attempt fails or if any other frame arrives first, with `4403` if the key is not allowed in the room, with `4404` if the room does not exist and the client did not ask to create it, with `4405` if it asked to create a room but the server lets only certain keys create rooms and this is not one of them, with `4410` if the room was created under an earlier version of this protocol, and with `4408` if no valid `auth` arrives within 10 seconds.
 
 **Creating a room.** A room that does not exist yet holds no storage at all. It comes into being when a key authenticates to it with the create flag set, and belongs to that key. A client sets that flag only when its user asked to create the room, so that a mistaken attempt to join cannot claim it. The server records that key as the creator and admits no other key until the creator appends `GENESIS`. From then on only current members are admitted. Room IDs are 128 random bits, so the creator is in practice the only party that knows the ID at this point.
 
@@ -379,7 +379,7 @@ On `stale_epoch`, `stale_log` or `rekey_required` the client syncs the log, reke
 
 The server stores a join request only if it is 228 bytes, names this room, its bundle and its own signature both verify under the bundle's key, `created_at` is within 10 minutes of the server's clock, the room exists, and the key is not already a member. Otherwise it replies with `error`: `bad_request`, `bad_signature`, `clock_skew`, `already_member` or `too_many_requests`; for a room that does not exist it closes with `4404`. Either way the socket is then closed. The server's checks keep junk out; clients verify every request themselves.
 
-Close codes: `4401` authentication failed, `4403` not a member, `4404` no such room, `4408` authentication timeout, `4410` room from an earlier protocol version, `4429` rate limited.
+Close codes: `4401` authentication failed, `4403` not a member, `4404` no such room, `4405` creating rooms not allowed for this key, `4408` authentication timeout, `4410` room from an earlier protocol version, `4429` rate limited.
 
 ### 8.4 Server checks on `append`
 

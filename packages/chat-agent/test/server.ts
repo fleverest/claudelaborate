@@ -29,7 +29,8 @@ export interface DevServer {
   stop(): Promise<void>;
 }
 
-export async function startServer(): Promise<DevServer> {
+/** `creators`: the server's ROOM_CREATORS setting; by default anyone may create rooms. */
+export async function startServer(options: { creators?: string } = {}): Promise<DevServer> {
   const port = await freePort();
   const persist = await mkdtemp(join(tmpdir(), "claudelaborate-wrangler-"));
   // wrangler.jsonc serves the web client from web/dist, which exists only after a web build.
@@ -38,7 +39,7 @@ export async function startServer(): Promise<DevServer> {
   await mkdir(assets);
   const child: ChildProcess = spawn(
     process.execPath,
-    [join(repoRoot, "node_modules/wrangler/bin/wrangler.js"), "dev", "--port", String(port), "--ip", "127.0.0.1", "--persist-to", persist, "--assets", assets, "--show-interactive-dev-session=false"],
+    [join(repoRoot, "node_modules/wrangler/bin/wrangler.js"), "dev", "--port", String(port), "--inspector-port", String(await freePort()), "--ip", "127.0.0.1", "--persist-to", persist, "--assets", assets, "--show-interactive-dev-session=false", "--var", `ROOM_CREATORS:${options.creators ?? "*"}`],
     { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WRANGLER_SEND_METRICS: "false" } },
   );
   let log = "";

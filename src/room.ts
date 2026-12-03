@@ -23,6 +23,7 @@ import {
   type Wrap,
   ZERO32,
 } from "./wire";
+import { mayCreateRooms } from "./creators";
 
 const MAX_ENVELOPE_CHARS = Math.ceil((MAX_ENVELOPE_BYTES * 4) / 3);
 const MAX_CID_CHARS = 32;
@@ -57,6 +58,8 @@ export const Close = {
   AUTH_TIMEOUT: 4408,
   /** The room was created under an earlier, incompatible version of the protocol. */
   OLD_ROOM: 4410,
+  /** This server lets only some keys create rooms, and not this one (ROOM_CREATORS, src/creators.ts). */
+  CREATE_CLOSED: 4405,
   RATE_LIMITED: 4429,
 } as const;
 
@@ -316,6 +319,7 @@ export class Room extends DurableObject<Env> {
     // created here, by the first key that proves itself and asks to create.
     if (!this.hasSchema()) {
       if (!create) return this.close(ws, Close.NO_ROOM, "no such room");
+      if (!(await mayCreateRooms(this.env.ROOM_CREATORS, pub))) return this.close(ws, Close.CREATE_CLOSED, "creating rooms is closed");
       ensureSchema(this.sql);
       this.schemaReady = true;
       this.setMeta("room_id", roomId.buffer);
@@ -325,6 +329,7 @@ export class Room extends DurableObject<Env> {
     if (stored && stored.entry.length !== ENTRY_BYTES) return this.close(ws, Close.OLD_ROOM, "room uses an older protocol version");
     const unclaimed = stored === null && this.meta("creator") === null;
     if (unclaimed && !create) return this.close(ws, Close.NO_ROOM, "no such room");
+    if (unclaimed && !(await mayCreateRooms(this.env.ROOM_CREATORS, pub))) return this.close(ws, Close.CREATE_CLOSED, "creating rooms is closed");
     if (unclaimed) this.setMeta("creator", pub.buffer);
     if (!this.isAuthorized(pub)) return this.close(ws, Close.NOT_MEMBER, "not a member");
 

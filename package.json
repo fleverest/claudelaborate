@@ -7,7 +7,7 @@
     "web"
   ],
   "scripts": {
-    "dev": "npm run build:web && wrangler dev",
+    "dev": "npm run build:web && wrangler dev --var ROOM_CREATORS:*",
     "deploy": "npm run build:web && wrangler deploy",
     "types": "wrangler types",
     "typecheck": "tsc --noEmit",

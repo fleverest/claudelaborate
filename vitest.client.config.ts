@@ -7,7 +7,8 @@ export default defineConfig({
   plugins: [
     cloudflareTest({
       wrangler: { configPath: "./wrangler.jsonc" },
-      miniflare: { compatibilityDate: "2026-08-22" },
+      // Anyone may create rooms here, whatever wrangler.jsonc says for the deployed server.
+      miniflare: { compatibilityDate: "2026-08-22", bindings: { ROOM_CREATORS: "*" } },
     }),
   ],
   test: {
