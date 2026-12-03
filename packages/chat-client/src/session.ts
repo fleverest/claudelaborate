@@ -862,7 +862,7 @@ export class RoomSession {
     // A first join needs something to check the room against (SPEC §6.3). Later
     // connects have the pinned head; a creator makes the first entry itself.
     if (mode === "join" && !this.pinned && !this.expectedGenesis && !this.allowUnpinnedJoin) {
-      throw new SessionError("genesis_required", "joining a room for the first time needs its genesis hash (<room id>.<genesis hash>)");
+      throw new SessionError("genesis_required", "joining a room for the first time needs the whole room link, including the room check after the dot (<room-id>.<room-check>)");
     }
     const gen = ++this.wsGen;
     this.live = false;

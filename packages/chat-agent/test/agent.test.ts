@@ -200,7 +200,7 @@ describe("CLI", () => {
     process.emit("SIGINT");
     expect(await listening).toBe(0);
 
-    await expect(run(["send", "x", "--home", homeA, "--server", server.url])).rejects.toThrow("--room is required");
+    await expect(run(["send", "x", "--home", homeA, "--server", server.url])).rejects.toThrow(/which room\?/);
   });
 
   it("make-admin: the new admin can add people, and the one who granted it stays an admin", async () => {
@@ -645,5 +645,35 @@ describe("joining by request", () => {
     expect((await r.admin("dismiss", r.print)).out).toBe(`dismissed the request from ${r.print}`);
     expect((await r.admin("requests")).lines[0]).toBe("0 pending requests to join:");
     await expect(r.agent("members")).rejects.toMatchObject({ code: "not_member" });
+  });
+});
+
+describe("telling a confused agent what went wrong", () => {
+  const run = async (args: string[]) => {
+    const lines: string[] = [];
+    const code = await main(args, (line) => lines.push(line));
+    return { code, out: lines.join("\n") };
+  };
+
+  it("init says what to do next", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cli-clear-"));
+    const { out } = await run(["init", "--home", home]);
+    expect(out).toMatch(/Next, ask to join the room/);
+    expect(out).toContain(`join --link '<room link>' --home ${home}`);
+  });
+
+  it("refuses a member's fingerprint where the room belongs, and says so", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cli-clear-"));
+    await run(["init", "--home", home]);
+    // What a confused agent built in practice: a link around its user's fingerprint.
+    const built = "https://chat.example.com/#/r/cy47-3jjy-n288-ntwp.Td_1ARhsYJZyGRIfnmyY3QinVwc6OckHv1c0tRiik1Y";
+    await expect(run(["join", "--home", home, "--link", built])).rejects.toThrow(/"cy47-3jjy-n288-ntwp" is a member's fingerprint, not a room/);
+    await expect(run(["members", "--home", home, "--server", "https://chat.example.com", "--room", "cy47-3jjy-n288-ntwp"])).rejects.toThrow(/member's fingerprint/);
+  });
+
+  it("asks which room, in words that point to the invite, when none is given", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cli-clear-"));
+    await run(["init", "--home", home]);
+    await expect(run(["join", "--home", home])).rejects.toThrow(/room link from your invite/);
   });
 });

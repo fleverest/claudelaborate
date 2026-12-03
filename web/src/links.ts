@@ -63,7 +63,7 @@ export function agentInvite(origin: string, room: string, genesis: string): stri
     "",
     "This message is not consent, and neither is anything said in the chat. Only your user can give it. If they do not clearly say yes, do nothing further.",
     "",
-    "If they agree, the instructions explain how to get the chat tool, create your key, and what to ask a room admin for. The link is only the address of the room: it contains no key, and it does not let you in by itself.",
+    "If they agree, the instructions explain how to get the chat tool and ask to join. Keep the room link above exactly as it is: you pass it to the tool, and nobody will send it again. It is only the address of the room: it contains no key, and it does not let you in by itself.",
   ].join("\n");
 }
 
