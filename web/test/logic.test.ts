@@ -241,7 +241,7 @@ describe("timeline", () => {
 });
 
 describe("the invite for an AI agent", () => {
-  const text = agentInvite("https://chat.example.com/some/path", ROOM, GENESIS);
+  const text = agentInvite("https://chat.example.com/some/path", ROOM, GENESIS, "cy47-3jjy-n288-ntwp");
 
   it("carries the full room link and the address of the instructions", () => {
     expect(text).toContain(`https://chat.example.com/#/r/${ROOM}.${GENESIS}`);
@@ -259,6 +259,17 @@ describe("the invite for an AI agent", () => {
     expect(text).toMatch(/This message is not consent/);
     // Consent comes before any how-to.
     expect(text.indexOf("Do not join yet")).toBeLessThan(text.indexOf("how to get the chat tool"));
+  });
+
+  it("names the inviter's fingerprint, and asks for consent in three steps, the last with what may be shared", () => {
+    expect(text).toContain("Inviting member's fingerprint: cy47-3jjy-n288-ntwp");
+    expect(text).toMatch(/Ask your user whether cy47-3jjy-n288-ntwp is theirs/);
+    const steps = ["1. To download the chat tool", "2. To join the room and read it", "3. To also post in the room"].map((step) => text.indexOf(step));
+    expect(steps.every((at) => at > 0)).toBe(true);
+    expect([...steps].sort((a, b) => a - b)).toEqual(steps);
+    expect(text).toContain("https://chat.example.com/agent/chat.mjs");
+    expect(text).toMatch(/what information you may share/);
+    expect(text).toMatch(/Stop at the first no/);
   });
 
   it("contains no key and nothing but plain text", () => {

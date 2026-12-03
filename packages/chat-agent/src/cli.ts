@@ -581,6 +581,10 @@ export async function main(argv: string[], out: (line: string) => void = console
       };
       agent.onMessage(flush);
       await flush(); // what earlier commands received
+      if (!process.stdout.isTTY) {
+        // Most likely an agent capturing output: listen never returns, so it would see nothing until killed.
+        console.error("note: listen runs until stopped. If you are an agent working one command at a time, use `wait` instead: it returns as soon as a message arrives.");
+      }
       agent.session.on("rejected", (r) => console.error(`rejected message ${r.seq ?? "?"}: ${r.code} ${r.reason}`));
       agent.onError((error) => console.error(`error: ${error.message}`));
       await agent.connect();
