@@ -339,3 +339,93 @@ describe("room links on the command line", () => {
     await expect(main(["send", "x", "--link", "https://a.example/#/r/abc", "--server", "https://a.example"], () => undefined)).rejects.toThrow(/either --link/);
   });
 });
+
+describe("commands for an agent working turn by turn", () => {
+  const run = async (args: string[]) => {
+    const lines: string[] = [];
+    const code = await main(args, (line) => lines.push(line));
+    return { code, out: lines.join("\n"), lines };
+  };
+
+  /** A room with an admin (home A) and an agent (home B) already added. */
+  async function room() {
+    const [homeA, homeB] = await Promise.all([0, 1].map(() => mkdtemp(join(tmpdir(), "cli-turns-"))));
+    const a = await run(["init", "--home", homeA]);
+    const b = await run(["init", "--home", homeB]);
+    const field = (text: string, name: string) => text.match(new RegExp(`${name}:\\s+(\\S+)`))![1];
+    const ref = (await run(["create-room", "--home", homeA, "--server", server.url])).out.match(/room: (\S+)/)![1];
+    const link = `${server.url}/#/r/${ref}`;
+    await run(["add", field(b.out, "bundle"), "--home", homeA, "--link", link]);
+    return { homeA, homeB, link, a: { id: field(a.out, "id"), print: field(a.out, "fingerprint") }, b: { id: field(b.out, "id"), print: field(b.out, "fingerprint"), bundle: field(b.out, "bundle") } };
+  }
+
+  it("request prints the key and fingerprint in words a person can act on", async () => {
+    const r = await room();
+    const { out, code } = await run(["request", "--home", r.homeB]);
+    expect(code).toBe(0);
+    expect(out).toContain(r.b.bundle);
+    expect(out).toContain(`It should be: ${r.b.print}`);
+    expect(out).toMatch(/Members and adding people/);
+  });
+
+  it("wait returns as soon as a message arrives, well before its timeout", async () => {
+    const r = await room();
+    const started = Date.now();
+    const waiting = run(["wait", "--home", r.homeB, "--link", r.link, "--timeout", "30"]);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await run(["send", "are you there?", "--home", r.homeA, "--link", r.link]);
+    const result = await waiting;
+    expect(result.code).toBe(0);
+    expect(result.lines).toHaveLength(1);
+    expect(result.lines[0]).toMatch(new RegExp(`^\\S+ ${r.a.print}: are you there\\?$`));
+    expect(Date.now() - started).toBeLessThan(15_000);
+  });
+
+  it("wait picks up what arrived while nobody was waiting, once, and is quiet when there is nothing", async () => {
+    const r = await room();
+    await run(["send", "first", "--home", r.homeA, "--link", r.link]);
+    await run(["send", "second", "--home", r.homeA, "--link", r.link]);
+    const caught = await run(["wait", "--home", r.homeB, "--link", r.link, "--timeout", "20"]);
+    expect(caught.lines.map((line) => line.split(": ")[1])).toEqual(["first", "second"]);
+    // Nothing new: it runs out its (short) timeout and prints nothing.
+    const quiet = await run(["wait", "--home", r.homeB, "--link", r.link, "--timeout", "2"]);
+    expect(quiet).toMatchObject({ code: 0, lines: [] });
+  });
+
+  it("wait refuses a timeout it cannot honour", async () => {
+    const r = await room();
+    await expect(run(["wait", "--home", r.homeB, "--link", r.link, "--timeout", "0"])).rejects.toThrow(/--timeout/);
+    await expect(run(["wait", "--home", r.homeB, "--link", r.link, "--timeout", "soon"])).rejects.toThrow(/--timeout/);
+  });
+
+  it("members lists everyone with role and fingerprint, and marks the caller", async () => {
+    const r = await room();
+    const { lines } = await run(["members", "--home", r.homeB, "--link", r.link]);
+    expect(lines[0]).toBe("2 members, epoch 2:");
+    expect(lines.find((line) => line.includes(r.a.id))).toMatch(new RegExp(`^  ${r.a.print}  admin   ${r.a.id}$`));
+    expect(lines.find((line) => line.includes(r.b.id))).toMatch(new RegExp(`^  ${r.b.print}  member  ${r.b.id}  \\(you\\)$`));
+  });
+
+  it("user records who the agent works for, and marks only that member's messages", async () => {
+    const r = await room();
+    expect((await run(["user", "--home", r.homeB])).out).toBe("no user recorded");
+    const recorded = await run(["user", r.a.print.toUpperCase(), "--home", r.homeB]);
+    expect(recorded.out).toContain(`messages from ${r.a.print} will be marked "(your user)"`);
+    expect(recorded.out).toMatch(/recognition only/);
+    expect((await run(["user", "--home", r.homeB])).out).toBe(`your user is ${r.a.print}`);
+
+    await run(["send", "it's me", "--home", r.homeA, "--link", r.link]);
+    const marked = await run(["wait", "--home", r.homeB, "--link", r.link, "--timeout", "20"]);
+    expect(marked.lines[0]).toMatch(new RegExp(` ${r.a.print} \\(your user\\): it's me$`));
+    const { lines } = await run(["members", "--home", r.homeB, "--link", r.link]);
+    expect(lines.find((line) => line.includes(r.a.id))).toMatch(/\(your user\)$/);
+
+    await expect(run(["user", "not-a-fingerprint", "--home", r.homeB])).rejects.toThrow(/fingerprint like/);
+    expect((await run(["user", "none", "--home", r.homeB])).out).toMatch(/cleared/);
+    expect((await run(["user", "--home", r.homeB])).out).toBe("no user recorded");
+  });
+
+  it("version says it is a build label", async () => {
+    expect((await run(["version"])).out).toMatch(/^(build \S+|built from source)$/);
+  });
+});
