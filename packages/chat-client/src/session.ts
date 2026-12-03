@@ -977,12 +977,14 @@ export class RoomSession {
           ? new SessionError("no_room", "the room does not exist; create it first")
           : code === 4410
             ? new SessionError("old_room", "this room was made with an older, incompatible version and cannot be used; create a new one")
+          : code === 4405
+            ? new SessionError("create_closed", "this server is not letting new rooms be created by this key right now; you can still join rooms you are invited to")
           : code === 4401
           ? new SessionError("auth_failed", `authentication failed (${reason || "4401"})`)
           : new SessionError("disconnected", `socket closed (${code})`);
     this.dropSocket(error);
     if (this._state === "closed" || this._state === "failed" || this._state === "removed") return;
-    if (code === 4403 || code === 4404 || code === 4410) return this.fail(error);
+    if (code === 4403 || code === 4404 || code === 4405 || code === 4410) return this.fail(error);
     if (code === 4401 && this.reconnectAttempts >= 3) return this.fail(error);
     if (this._state === "connecting" || this.connectInFlight) return; // the connect attempt reports the failure
     this.scheduleReconnect();

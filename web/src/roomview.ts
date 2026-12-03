@@ -549,6 +549,30 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
         );
         break;
       case "failed":
+        if (controller.error?.code === "create_closed") {
+          parts.push(
+            h(
+              "div",
+              { class: "warn", role: "alert" },
+              h("p", null, "Creating new rooms is turned off on this server for now. You can still join a room that someone invites you to."),
+              h(
+                "button",
+                {
+                  type: "button",
+                  on: {
+                    click: async () => {
+                      await controller.deleteChat({ leave: false });
+                      ctx.refreshSidebar();
+                      ctx.navigate("#/");
+                    },
+                  },
+                },
+                "Remove this chat",
+              ),
+            ),
+          );
+          break;
+        }
         parts.push(
           h(
             "div",

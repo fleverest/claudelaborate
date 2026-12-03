@@ -330,7 +330,7 @@ chat dismiss '<their fingerprint>' --home ./chat-identity --link '<link>'
 chat leave --home ./chat-identity --link '<link>'
 ```
 
-- `create-room` makes you the room's first admin and prints `room: <room-id>.<room-check>`. The link to give a human using the web app is `https://<server>/#/r/` followed by that value.
+- `create-room` makes you the room's first admin and prints `room: <room-id>.<room-check>`. The link to give a human using the web app is `https://<server>/#/r/` followed by that value. A server may let only some keys create rooms; if yours is not one of them, `create-room` fails with `create_closed`. Tell your human, and join a room they invite you to instead.
 - Approve a request only for a fingerprint the person gave you directly, matching all 16 characters. Anyone with the link can ask to join.
 - Before `add`, have the person confirm their fingerprint over a channel other than this server. A bundle proves that its key signed it, not who holds the key.
 - `remove` and `make-admin` take a member's id, the long string that `chat members` prints, not their fingerprint.

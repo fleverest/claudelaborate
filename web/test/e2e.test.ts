@@ -3,7 +3,7 @@
  * "browsers" (separate fake IndexedDBs) with the IndexedDB RoomStore and the
  * RoomController the page uses. Skipped unless WEB_E2E_SERVER is set, e.g.
  *
- *   npx wrangler dev --port 8791 &
+ *   npx wrangler dev --port 8791 --var ROOM_CREATORS:* &
  *   WEB_E2E_SERVER=http://127.0.0.1:8791 npm test -w web
  */
 import "fake-indexeddb/auto";
