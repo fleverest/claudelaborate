@@ -161,7 +161,7 @@ async function render(ctx: AppContext): Promise<void> {
               { class: "warn", role: "alert" },
               "This link has a room ID but not the room's check value (the part after the dot), so this app cannot check that the server shows you the room your contact meant. It was not opened.",
             ),
-            h("p", null, "Ask whoever sent it for the full link. In their room it is under “Room info”, then “Link & name”, and looks like …/#/r/<room>.<fingerprint>."),
+            h("p", null, "Ask whoever sent it for the full link. In their room it is under “Room info”, then “Settings”, and looks like …/#/r/<room>.<fingerprint>."),
             h("p", null, h("a", { href: "#/" }, "Go to your chats")),
           ),
         );

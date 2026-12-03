@@ -200,6 +200,55 @@ describe.skipIf(!SERVER)("against a live server", () => {
     c.close();
   });
 
+    it("an admin removes a member, who is told; chats can be deleted, leaving the room or not", async () => {
+    const room = newRoomId();
+    const aliceApp = await browser();
+    const alice = await createIdentity(null);
+    await aliceApp.setIdentity(alice);
+    await aliceApp.putRoom({ room, label: "", addedAt: 1, status: "creating", lastOpenedAt: 1 });
+    const a = open(aliceApp, alice, room, true);
+    await a.open();
+
+    const people = [];
+    for (const name of ["bob", "carol"]) {
+      const app = await browser();
+      const stored = await createIdentity(null);
+      await app.setIdentity(stored);
+      await app.putRoom({ room, label: name, addedAt: 1, status: "pending", lastOpenedAt: 1 });
+      await a.addMember(stored.bundle, stored.identity.id, 1);
+      const c = open(app, stored, room, false, a.genesis);
+      await c.open();
+      await until(c, () => c.phase === "ready");
+      people.push({ app, stored, c });
+    }
+    const [bob, carol] = people;
+
+    // Remove carol: she is told, and cannot read what is said next.
+    await a.removeMember(carol.stored.identity.id);
+    expect(a.members.has(carol.stored.identity.id)).toBe(false);
+    await until(carol.c, () => carol.c.phase === "removed");
+    await a.sendText("after carol left");
+    await until(bob.c, () => texts(bob.c).includes("after carol left"));
+    expect(texts(carol.c)).not.toContain("after carol left");
+
+    // Carol deletes the chat from her device (she is no longer a member, so nothing to leave).
+    await carol.c.deleteChat({ leave: false });
+    expect(await carol.app.getRoom(room)).toBeUndefined();
+    expect(await carol.app.getTimeline(room)).toEqual([]);
+
+    // Alice is the only admin, and bob is still there: she cannot leave.
+    await expect(a.deleteChat({ leave: true })).rejects.toMatchObject({ code: "last_admin" });
+    expect(await aliceApp.getRoom(room)).toBeDefined();
+
+    // Bob leaves and deletes: he is no longer a member, and the chat is gone from his device.
+    await bob.c.deleteChat({ leave: true });
+    expect(await bob.app.getRoom(room)).toBeUndefined();
+    const a2 = open(aliceApp, alice, room, false, a.genesis);
+    await a2.open();
+    expect(a2.members.has(bob.stored.identity.id)).toBe(false);
+    a2.close();
+  });
+
     it("waits with reason no_room for a room that does not exist, and never creates it", async () => {
     const app = await browser();
     const me = await createIdentity(null);

@@ -411,6 +411,30 @@ export class RoomController {
     await this.session.makeAdmin(id);
   }
 
+  /**
+   * Removes a member (admins only). The room key is changed in the same step,
+   * and the new key is given only to the members who stay: the removed member
+   * cannot read anything sent from now on, though they keep what they saw.
+   */
+  async removeMember(id: string): Promise<void> {
+    if (!this.session) throw new Error("not connected");
+    await this.session.removeMember(id);
+  }
+
+  /**
+   * Deletes this chat from this device: its history, keys and record. With
+   * `leave`, first leaves the room, so this key stops being a member;
+   * otherwise it stays a member and could open the room again from its link.
+   * Fails with `last_admin` if this is the only admin and others remain.
+   */
+  async deleteChat(options: { leave: boolean }): Promise<void> {
+    if (options.leave && this.phase === "ready" && this.session) await this.session.leave();
+    // Let pending history writes land before deleting, or they would put some of it back.
+    await this.flush();
+    this.close();
+    await this.options.app.forgetRoom(this.room);
+  }
+
   // --------------------------------------------------------------- locks
 
   private async acquireLock(): Promise<boolean> {

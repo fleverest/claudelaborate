@@ -276,7 +276,7 @@ Handlers never receive your own messages, and do not receive history unless you 
 
 | Situation | Who to ask | What to ask for |
 |---|---|---|
-| You have no room link, or one without a dot | Whoever invited you | The full room link from "Room link and local name" |
+| You have no room link, or one without a dot | Whoever invited you | The full room link from "Settings" |
 | `error: not_member` | Your user, to pass on to a room admin | To approve your request: run `chat join` and give them the fingerprint it prints |
 | `error: no_room` | Whoever invited you | To check the link; the room does not exist on this server |
 | `error: genesis_required` | Whoever invited you | The full room link, with the room check after the dot. Check first that you used the link from your invite |
