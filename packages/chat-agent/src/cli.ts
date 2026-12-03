@@ -27,6 +27,7 @@ import { parseArgs } from "node:util";
 import { formatRoomRef, newRoomId, parseRoomRef } from "chat-client";
 import { fingerprint, fromB64u } from "chat-crypto";
 import { Agent, defaultHome, type IncomingMessage } from "./agent.js";
+import type { InboxMessage } from "./filestore.js";
 import { readFile, rm } from "node:fs/promises";
 import { createKeyFile, loadKeyFile, readPublicParts, writePrivateFile } from "./keyfile.js";
 
@@ -40,8 +41,11 @@ commands:
   remove <id> --server URL --room ID         remove a member (admin only); rotates the room key
   make-admin <id> --server URL --room ID     make a member an admin (admin only); you stay an admin
   leave --server URL --room ID               leave the room; the next sender rotates the key
-  send <text> --server URL --room ID
-  listen --server URL --room ID [--history] [--json]
+  send <text> --server URL --room ID [--quiet SECONDS] [--force]
+                                             waits --quiet seconds (default 5); if new messages arrived
+                                             that you have not seen, prints them and exits 3 without
+                                             sending. --force sends at once, without checking
+  listen --server URL --room ID [--json]     print messages as they arrive, starting with any not yet shown
   wait --server URL --room ID [--timeout SECONDS] [--json]
                                              print new messages and exit as soon as there are any;
                                              exit quietly after the timeout (default 50) if there are none
@@ -56,6 +60,9 @@ time needs both parts. In place of --server and --room you can give --link URL: 
 link as the web app shows it, https://<server>/#/r/<room id>.<genesis hash>.
 
 common options: --home DIR, --key FILE, --passphrase-env NAME, --link URL
+
+Defaults: --home from CLAUDELABORATE_HOME (else ~/.claudelaborate). The room from
+CLAUDELABORATE_LINK, else the last --link given with this home, so it can be left out.
 
 Instructions written for AI agents are served at <server>/agent.`;
 
@@ -84,6 +91,21 @@ export function parseRoomLink(link: string): { server: string; room: string } {
 /** A fingerprint as SPEC §12 writes it: 16 Crockford base32 characters in four groups. */
 const FINGERPRINT = /^[0-9a-hjkmnp-tv-z]{4}(-[0-9a-hjkmnp-tv-z]{4}){3}$/;
 
+function toInbox(msg: IncomingMessage): InboxMessage {
+  return {
+    id: msg.id,
+    seq: msg.seq,
+    serverTime: msg.serverTime,
+    sentAt: msg.sentAt,
+    sender: msg.sender,
+    senderFingerprint: msg.senderFingerprint,
+    kind: msg.kind,
+    supported: msg.supported,
+    text: msg.text,
+    parentMissing: msg.parentMissing,
+  };
+}
+
 const OPTIONS = {
   home: { type: "string" },
   key: { type: "string" },
@@ -91,12 +113,13 @@ const OPTIONS = {
   room: { type: "string" },
   link: { type: "string" },
   "passphrase-env": { type: "string" },
-  force: { type: "boolean" },
   admin: { type: "boolean" },
   "share-history": { type: "boolean" },
   "expect-id": { type: "string" },
   history: { type: "boolean" },
   timeout: { type: "string" },
+  quiet: { type: "string" },
+  force: { type: "boolean" },
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
 } as const;
@@ -156,15 +179,33 @@ export async function main(argv: string[], out: (line: string) => void = console
   if (values["passphrase-env"] && passphrase === undefined) throw new Error(`${passphraseEnv} is not set`);
 
   // A room link as the web app shows it carries both the server and the room reference.
-  const fromLink = values.link === undefined ? null : parseRoomLink(values.link);
-  if (fromLink && (values.server || values.room)) throw new Error("give either --link, or --server and --room, not both");
+  if (values.link !== undefined && (values.server || values.room)) throw new Error("give either --link, or --server and --room, not both");
+  // The room comes from, in order: --link, or --server and --room; then CLAUDELABORATE_LINK;
+  // then the last room link this home used, so an agent need not repeat it on every command.
+  const linkFile = join(home, "link.txt");
+  let linkText = values.link;
+  if (linkText === undefined && !values.server && !values.room) {
+    linkText = process.env.CLAUDELABORATE_LINK || (await readFile(linkFile, "utf8").then((t) => t.trim(), () => undefined)) || undefined;
+  }
+  const fromLink = linkText === undefined ? null : parseRoomLink(linkText);
+  // Remember an explicitly given link for next time.
+  if (values.link !== undefined && fromLink) await writePrivateFile(linkFile, `${values.link.trim()}\n`).catch(() => undefined);
   const need = (name: "server" | "room"): string => {
     const value = fromLink ? fromLink[name] : values[name];
-    if (!value) throw new Error(`--${name} is required (or give --link)`);
+    if (!value) throw new Error(`--${name} is required (or give --link, or set CLAUDELABORATE_LINK)`);
     return value;
   };
-  const openAgent = async (roomId: string, deliverHistory = false) =>
-    Agent.open({ home, serverUrl: need("server"), roomId, deliverHistory, identity: await loadKeyFile(keyFile, { passphrase }) });
+  /**
+   * Opens the room. Every message from another member that this command's
+   * session processes goes into the inbox, whatever the command is: the
+   * session processes each message once, so a message that a `send` happened
+   * to receive must still reach the next `wait` or `listen`.
+   */
+  const openAgent = async (roomId: string) => {
+    const agent = await Agent.open({ home, serverUrl: need("server"), roomId, deliverHistory: true, identity: await loadKeyFile(keyFile, { passphrase }) });
+    agent.onMessage((msg) => agent.store.appendInbox([toInbox(msg)]));
+    return agent;
+  };
 
   // Which member is the person this agent works for, if it has been told (the `user` command).
   // Used only to mark that member's messages; it never makes a chat message an instruction.
@@ -177,7 +218,7 @@ export async function main(argv: string[], out: (line: string) => void = console
       return null;
     }
   };
-  const describeMessage = (msg: IncomingMessage, userFingerprint: string | null): string => {
+  const describeMessage = (msg: InboxMessage, userFingerprint: string | null): string => {
     const isUser = msg.senderFingerprint === userFingerprint;
     if (values.json) {
       return JSON.stringify({
@@ -253,14 +294,18 @@ export async function main(argv: string[], out: (line: string) => void = console
       const seconds = values.timeout === undefined ? 50 : Number(values.timeout);
       if (!Number.isFinite(seconds) || seconds < 1 || seconds > 600) throw new Error("--timeout must be between 1 and 600 seconds");
       const userFingerprint = await readUser();
-      // Unseen messages from while this agent was away count as new: nothing is skipped between waits.
-      const agent = await openAgent(need("room"), true);
-      const lines: string[] = [];
+      const agent = await openAgent(need("room"));
+      const print = (messages: InboxMessage[]) => {
+        for (const message of messages) out(describeMessage(message, userFingerprint));
+      };
+      // Anything received by an earlier command is returned too, together with
+      // what the server has now: wait syncs first, and returns at once if
+      // there is anything at all.
+      const earlier = await agent.store.takeInbox();
       let finish: () => void = () => undefined;
       const finished = new Promise<void>((resolve) => (finish = resolve));
       let settle: ReturnType<typeof setTimeout> | null = null;
-      agent.onMessage((msg) => {
-        lines.push(describeMessage(msg, userFingerprint));
+      agent.onMessage(() => {
         // Return promptly, but give a burst of messages a moment to arrive together.
         if (settle) clearTimeout(settle);
         settle = setTimeout(finish, 400);
@@ -273,16 +318,23 @@ export async function main(argv: string[], out: (line: string) => void = console
       const deadline = setTimeout(finish, seconds * 1000);
       process.once("SIGINT", finish);
       process.once("SIGTERM", finish);
+      let shown = 0;
       try {
-        await agent.connect();
+        await agent.connect(); // the sync puts anything new into the inbox
+        if (earlier.length > 0 || settle) finish();
         await finished;
       } finally {
         clearTimeout(deadline);
         if (settle) clearTimeout(settle);
-        for (const line of lines) out(line);
+        // Close first, then print the inbox: a message that arrived while
+        // closing is in it too, and anything the session never processed is
+        // still on the server for the next command.
         await agent.close();
+        const messages = [...earlier, ...(await agent.store.takeInbox())].sort((a, b) => a.seq - b.seq);
+        shown = messages.length;
+        print(messages);
       }
-      if (lines.length === 0 && !agent.session.error) console.error(`no new messages in ${seconds} seconds`);
+      if (shown === 0 && !agent.session.error) console.error(`no new messages in ${seconds} seconds`);
       return agent.session.error ? 1 : 0;
     }
     case "init": {
@@ -378,17 +430,41 @@ export async function main(argv: string[], out: (line: string) => void = console
     case "send": {
       const text = rest.join(" ");
       if (!text) throw new Error("send needs text");
+      const quiet = values.quiet === undefined ? 5 : Number(values.quiet);
+      if (!Number.isFinite(quiet) || quiet < 0 || quiet > 120) throw new Error("--quiet must be between 0 and 120 seconds");
       const agent = await openAgent(need("room"));
-      await agent.connect();
-      const sent = await agent.send(text);
-      out(`sent ${sent.id}`);
-      await agent.close();
-      return 0;
+      try {
+        await agent.connect(); // syncs: anything that arrived meanwhile goes to the inbox
+        if (!values.force) {
+          // Give the room a moment, then check: if anyone has said something
+          // the agent has not seen, the reply was written without it. Show
+          // those messages instead of sending, so the reply can be reconsidered.
+          if (quiet > 0) await new Promise((resolve) => setTimeout(resolve, quiet * 1000));
+          await agent.idle();
+          const unseen = await agent.store.takeInbox();
+          if (unseen.length > 0) {
+            const userFingerprint = await readUser();
+            out(`not sent: ${unseen.length} new message${unseen.length === 1 ? "" : "s"} arrived first. Read ${unseen.length === 1 ? "it" : "them"}, then send again, changed or as it was:`);
+            for (const message of unseen) out(describeMessage(message, userFingerprint));
+            return 3;
+          }
+        }
+        const sent = await agent.send(text);
+        out(`sent ${sent.id}`);
+        return 0;
+      } finally {
+        await agent.close();
+      }
     }
     case "listen": {
-      const agent = await openAgent(need("room"), values.history);
+      const agent = await openAgent(need("room"));
       const userFingerprint = await readUser();
-      agent.onMessage((msg) => out(describeMessage(msg, userFingerprint)));
+      // Print through the inbox, so that what another command received meanwhile is shown too, once.
+      const flush = async () => {
+        for (const message of await agent.store.takeInbox()) out(describeMessage(message, userFingerprint));
+      };
+      agent.onMessage(flush);
+      await flush(); // what earlier commands received
       agent.session.on("rejected", (r) => console.error(`rejected message ${r.seq ?? "?"}: ${r.code} ${r.reason}`));
       agent.onError((error) => console.error(`error: ${error.message}`));
       await agent.connect();

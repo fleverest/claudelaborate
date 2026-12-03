@@ -40,6 +40,33 @@ function createdAt(bundleText: string): number {
   }
 }
 
+/**
+ * A message from another member, decrypted and verified, waiting to be
+ * handed to the agent (`wait` and `listen` print from here). Plain data so it
+ * can be stored as JSON.
+ */
+export interface InboxMessage {
+  id: string;
+  seq: number;
+  serverTime: number;
+  sentAt: number;
+  sender: string;
+  senderFingerprint: string;
+  kind: number;
+  supported: boolean;
+  text: string | null;
+  parentMissing: boolean;
+}
+
+interface InboxJson {
+  pending: InboxMessage[];
+  /** IDs already handed over, newest last, so a message is never handed over twice. */
+  delivered: string[];
+}
+
+/** How many delivered IDs the inbox remembers. */
+const MAX_DELIVERED = 5_000;
+
 /** Replay-guard IDs kept per room. Older ones are dropped; see SPEC §11 on replays. */
 const MAX_SEEN = 50_000;
 const LOCK_WAIT_MS = 5_000;
@@ -50,6 +77,8 @@ export class FileStore implements RoomStore {
   private state: StateJson | null = null;
   private seen = new Set<string>();
   private writing: Promise<void> = Promise.resolve();
+  readonly inboxPath: string;
+  private inboxQueue: Promise<unknown> = Promise.resolve();
 
   /**
    * @param dir the state directory (created 0700 if missing)
@@ -63,6 +92,7 @@ export class FileStore implements RoomStore {
   ) {
     if (!/^[A-Za-z0-9_-]{22}$/.test(roomId)) throw new TypeError("roomId must be 22 base64url characters");
     this.path = join(dir, "rooms", `${roomId}.json`);
+    this.inboxPath = join(dir, "rooms", `${roomId}.inbox`);
   }
 
   private async load(): Promise<StateJson> {
@@ -115,8 +145,7 @@ export class FileStore implements RoomStore {
    * after `STALE_LOCK_MS`. If the lock cannot be had in time the write goes
    * ahead anyway: the merge still protects against most losses.
    */
-  private async lock(): Promise<() => Promise<void>> {
-    const lockPath = `${this.path}.lock`;
+  private async lock(lockPath = `${this.path}.lock`): Promise<() => Promise<void>> {
     const deadline = Date.now() + LOCK_WAIT_MS;
     for (;;) {
       try {
@@ -134,6 +163,85 @@ export class FileStore implements RoomStore {
         else await new Promise((resolve) => setTimeout(resolve, 15 + Math.random() * 25));
       }
     }
+  }
+
+  // ------------------------------------------------------------------ inbox
+  //
+  // Messages from others are put here by every command that connects, and
+  // taken out only by the commands that show them to the agent. The session's
+  // replay guard means a message is processed once, by whichever command
+  // happens to be connected when it arrives; without the inbox, a message
+  // processed by `send` or `members` was never shown to anyone.
+  //
+  // The file holds decrypted text, so it is encrypted under the state key,
+  // like the room keys. Each change is a locked read-modify-write of the file,
+  // so concurrent commands neither lose nor duplicate messages.
+
+  /** Adds messages to the inbox, skipping any already pending or already handed over. */
+  appendInbox(messages: InboxMessage[]): Promise<void> {
+    return this.withInbox((inbox) => {
+      const known = new Set([...inbox.delivered, ...inbox.pending.map((m) => m.id)]);
+      for (const message of messages) if (!known.has(message.id)) inbox.pending.push(message);
+      return undefined;
+    });
+  }
+
+  /** Takes every pending message, oldest first, and records them as handed over. */
+  takeInbox(): Promise<InboxMessage[]> {
+    return this.withInbox((inbox) => {
+      const taken = inbox.pending.sort((a, b) => a.seq - b.seq || a.serverTime - b.serverTime);
+      inbox.pending = [];
+      inbox.delivered = [...inbox.delivered, ...taken.map((m) => m.id)].slice(-MAX_DELIVERED);
+      return taken;
+    });
+  }
+
+  private withInbox<T>(change: (inbox: InboxJson) => T): Promise<T> {
+    const run = async (): Promise<T> => {
+      const unlock = await this.lock(`${this.inboxPath}.lock`);
+      try {
+        const inbox = await this.readInbox();
+        const result = change(inbox);
+        const nonce = crypto.getRandomValues(new Uint8Array(12));
+        const sealed = new Uint8Array(
+          await crypto.subtle.encrypt(
+            { name: "AES-GCM", iv: nonce, additionalData: this.inboxAad() },
+            this.stateKey,
+            new TextEncoder().encode(JSON.stringify(inbox)),
+          ),
+        );
+        await writePrivateFile(this.inboxPath, `${JSON.stringify({ nonce: b64u(nonce), sealed: b64u(sealed) })}\n`);
+        return result;
+      } finally {
+        await unlock();
+      }
+    };
+    // Serialize within this process too, so one process never waits on its own lock.
+    const next = this.inboxQueue.catch(() => undefined).then(run);
+    this.inboxQueue = next;
+    return next;
+  }
+
+  private async readInbox(): Promise<InboxJson> {
+    let text: string;
+    try {
+      text = await readFile(this.inboxPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { pending: [], delivered: [] };
+      throw error;
+    }
+    const stored = JSON.parse(text) as { nonce: string; sealed: string };
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: fromB64u(stored.nonce), additionalData: this.inboxAad() },
+      this.stateKey,
+      fromB64u(stored.sealed),
+    );
+    const inbox = JSON.parse(new TextDecoder().decode(plain)) as InboxJson;
+    return { pending: inbox.pending ?? [], delivered: inbox.delivered ?? [] };
+  }
+
+  private inboxAad(): Uint8Array<ArrayBuffer> {
+    return concat(new TextEncoder().encode("claudelaborate-agent/v1/inbox"), fromB64u(this.roomId));
   }
 
   /** Merges state written to the file by others: keys and bundles it lacks, seen IDs, and a further pinned head or cursor. */
