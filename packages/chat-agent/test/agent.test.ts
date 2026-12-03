@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { formatRoomRef, newRoomId } from "chat-client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Agent, createKeyFile, FileStore, type IncomingMessage } from "../src/index.js";
-import { main } from "../src/cli.js";
+import { main, normalizeArgs } from "../src/cli.js";
+import { readPublicParts } from "../src/keyfile.js";
 import { type DevServer, startServer } from "./server.js";
 
 let server: DevServer;
@@ -200,6 +201,82 @@ describe("CLI", () => {
     expect(await listening).toBe(0);
 
     await expect(run(["send", "x", "--home", homeA, "--server", server.url])).rejects.toThrow("--room is required");
+  });
+
+  it("make-admin: the new admin can add people, and the one who granted it stays an admin", async () => {
+    const homes = await Promise.all([0, 1, 2].map(() => mkdtemp(join(tmpdir(), "cli-admin-"))));
+    const run = async (args: string[]) => {
+      const lines: string[] = [];
+      const code = await main(args, (line) => lines.push(line));
+      return { code, out: lines.join("\n") };
+    };
+    const ids: string[] = [];
+    const bundles: string[] = [];
+    for (const h of homes) {
+      const init = await run(["init", "--home", h]);
+      ids.push(init.out.match(/id:\s+(\S+)/)![1]);
+      bundles.push(init.out.match(/bundle:\s+(\S+)/)![1]);
+    }
+    const [homeA, homeB] = homes;
+    const roomId = (await run(["create-room", "--home", homeA, "--server", server.url])).out.match(/room: (\S+)/)![1];
+    const common = ["--server", server.url, "--room", roomId];
+    await run(["add", bundles[1], "--home", homeA, ...common]);
+
+    // A plain member cannot make anyone an admin, or add anyone.
+    await expect(run(["make-admin", ids[1], "--home", homeB, ...common])).rejects.toMatchObject({ code: "not_admin" });
+    await expect(run(["add", bundles[2], "--home", homeB, ...common])).rejects.toMatchObject({ code: "not_admin" });
+
+    const made = await run(["make-admin", ids[1], "--home", homeA, ...common]);
+    expect(made.code).toBe(0);
+    expect(made.out).toMatch(/^made \S+ \(\w{4}-\w{4}-\w{4}-\w{4}\) an admin at log seq 2$/);
+    expect(made.out).toContain(ids[1]);
+    await expect(run(["make-admin", ids[1], "--home", homeA, ...common])).rejects.toMatchObject({ code: "already_admin" });
+
+    // The new admin can now add someone.
+    expect((await run(["add", bundles[2], "--home", homeB, ...common])).code).toBe(0);
+
+    // Both are admins in the verified log.
+    const a = await Agent.open({ home: homeA, serverUrl: server.url, roomId, session: fast });
+    await a.connect();
+    expect(new Map(a.session.members)).toEqual(
+      new Map([
+        [ids[0], 2],
+        [ids[1], 2],
+        [ids[2], 1],
+      ]),
+    );
+    await a.close();
+  });
+
+  it("takes ids, bundles and room ids that start with a dash as values, not options", async () => {
+    // About 1 in 64 random identities starts with "-" (b64u). Such a run used to fail to parse its arguments.
+    const dashId = `-${"A".repeat(42)}`;
+    const homeA = await mkdtemp(join(tmpdir(), "cli-dash-"));
+    const run = (args: string[]) => main(args, () => undefined);
+    await run(["init", "--home", homeA]);
+    const roomId = await (async () => {
+      const lines: string[] = [];
+      await main(["create-room", "--home", homeA, "--server", server.url], (l) => lines.push(l));
+      return lines.join("\n").match(/room: (\S+)/)![1];
+    })();
+    const common = ["--home", homeA, "--server", server.url, "--room", roomId];
+    // Each reaches the session (which refuses it on its merits) instead of failing in the argument parser.
+    await expect(run(["make-admin", dashId, ...common])).rejects.toMatchObject({ code: "not_a_member" });
+    await expect(run(["remove", dashId, ...common])).rejects.toMatchObject({ code: "not_a_member" });
+    const bundle = (await readPublicParts(join(homeA, "identity.json"))).bundle;
+    await expect(run(["add", Buffer.from(bundle).toString("base64url"), ...common, "--expect-id", dashId])).rejects.toThrow(
+      "the bundle is not for the expected identity",
+    );
+  });
+
+  it("normalizeArgs: only known options are options", async () => {
+    expect(normalizeArgs(["remove", "-abc", "--room", "-room", "--home=/h", "--json"])).toEqual(["--room=-room", "--home=/h", "--json", "--", "remove", "-abc"]);
+    expect(normalizeArgs(["send", "--expect-id", "--x-y", "-h"])).toEqual(["--expect-id=--x-y", "-h", "--", "send"]);
+    // A forgotten value is not filled with the next option, so parseArgs reports it.
+    expect(normalizeArgs(["add", "B", "--expect-id", "--room", "R"])).toEqual(["--expect-id", "--room=R", "--", "add", "B"]);
+    expect(normalizeArgs(["send", "--", "--room", "x"])).toEqual(["--", "send", "--room", "x"]);
+    // Mistyped options stay options and are still refused.
+    await expect(main(["send", "--rooom", "x"], () => undefined)).rejects.toMatchObject({ code: "ERR_PARSE_ARGS_UNKNOWN_OPTION" });
   });
 
   it("remove and leave", async () => {

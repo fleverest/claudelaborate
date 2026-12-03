@@ -629,6 +629,35 @@ export class RoomSession {
   }
 
   /**
+   * Makes a member an admin (SET_ROLE with role 2, SPEC §6.2). Only an admin
+   * can. Changes nothing else: the caller stays an admin, every admin has the
+   * same powers, and the room key is not rotated (a role does not change who
+   * can read). Fails with `not_a_member` if the member is not in the verified
+   * log, and with `already_admin` if they are an admin already (for instance
+   * because another admin promoted them first).
+   *
+   * @param member the member's identity string (`b64u(ed25519_pub)`) or raw 32-byte public key
+   */
+  async makeAdmin(member: string | Uint8Array): Promise<AppendResult & { member: string }> {
+    let subject: Uint8Array;
+    try {
+      subject = typeof member === "string" ? fromB64u(member.trim()) : new Uint8Array(member);
+    } catch {
+      throw new SessionError("bad_argument", "a member is given as an identity string (b64u of the Ed25519 key)");
+    }
+    if (subject.length !== 32) throw new SessionError("bad_argument", "a member is a 32-byte Ed25519 public key");
+    const id = b64u(subject);
+    const result = await this.appendWithRetries(() => {
+      if (roleOfMe(this.log, this.identity.id) !== Role.ADMIN) throw new SessionError("not_admin", "only an admin can make someone an admin");
+      const current = this.log.members.get(id);
+      if (current === undefined) throw new SessionError("not_a_member", `${id} is not a member of the room`);
+      if (current === Role.ADMIN) throw new SessionError("already_admin", `${id} is already an admin`);
+      return { op: Op.SET_ROLE, subject, role: Role.ADMIN };
+    }, "make admin");
+    return { ...result, member: id };
+  }
+
+  /**
    * Leaves the room (LEAVE, SPEC §6.2). Does not rotate the key: the room
    * becomes rekey-pending, and the next member to send appends a REKEY first,
    * so nothing is sent under a key this identity still holds. The session
