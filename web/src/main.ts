@@ -339,7 +339,7 @@ async function renderSidebar(ctx: AppContext): Promise<void> {
       ),
       stored.backup ? null : h("a", { href: "#/settings", class: "side-warn" }, "⚠ This identity has no backup"),
       h("p", { class: "side-trust" }, icon("lock"), h("span", null, TRUST_TEXT, " ", h("a", { href: "#/about" }, "What this cannot protect"))),
-      BUILD ? h("span", { class: "version", title: "The commit this page was built from" }, BUILD) : null,
+      BUILD ? h("span", { class: "version", title: "Which release of this app you are looking at. The agent tool prints the same label for the same release." }, `build ${BUILD}`) : null,
     ),
   );
   sidebar.hidden = appEl.dataset.mode !== "app";

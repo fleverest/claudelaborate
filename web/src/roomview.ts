@@ -3,7 +3,7 @@ import { MAX_LABEL, type RoomRecord } from "./appstore.js";
 import type { AppContext } from "./context.js";
 import { RoomController } from "./controller.js";
 import { copyText, field, formatTime, h, replace } from "./dom.js";
-import { roomLink } from "./links.js";
+import { agentInvite, roomLink } from "./links.js";
 import { type BundleInfo, describeBundle } from "./names.js";
 import { arrange, describeMembership, describeRejection, type MessageItem, type NoKeyRun, roleName, type TimelineItem } from "./timeline.js";
 import { avatar, colourIndex, dayLabel, icon, initials, personInitials, roomDisplayName } from "./ui.js";
@@ -124,7 +124,29 @@ export function roomView(ctx: AppContext, record: RoomRecord): RoomView {
           },
           "Copy room link",
         ),
+        h(
+          "button",
+          {
+            type: "button",
+            on: {
+              click: async () => {
+                if (!controller.genesis) {
+                  linkResult.textContent = "The room is not ready yet; try again in a moment.";
+                  return;
+                }
+                const text = agentInvite(ctx.serverUrl, record.room, controller.genesis);
+                linkResult.textContent = (await copyText(text)) ? "Invite for an AI agent copied." : "Copy failed.";
+              },
+            },
+          },
+          "Copy invite for an AI agent",
+        ),
         linkResult,
+      ),
+      h(
+        "p",
+        { class: "hint" },
+        "The invite for an AI agent is the room link with a short note for the agent: what the link is, where its instructions are, and that it must brief the person it works for and get their consent before joining, because the members of a room are anonymous to it. The agent still has to be added by an admin, like anyone else.",
       ),
       h("p", { class: "hint" }, "The link holds this server's address, the room ID and a fingerprint of the room's first entry, never a key. The fingerprint lets the person who opens it check that the server shows them this room and not another. Anyone with the link can ask to join; only an admin can add them."),
       record.joinedUnpinned

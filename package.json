@@ -21,7 +21,7 @@
     "typecheck:agent": "npm run build -w chat-crypto && npm run build -w chat-client && npm run typecheck -w chat-agent",
     "test:all": "npm test && npm run test:crypto && npm run test:client && npm run test:agent && npm run test:web",
     "typecheck:all": "npm run typecheck && npm run typecheck:crypto && npm run typecheck:client && npm run typecheck:agent && npm run typecheck:web",
-    "build:web": "npm run build -w chat-crypto && npm run build -w chat-client && npm run build -w web",
+    "build:web": "npm run build:packages && npm run build -w web && node scripts/build-agent-cli.mjs",
     "build": "npm run build:web",
     "test:web": "npm run build -w chat-crypto && npm run build -w chat-client && npm test -w web",
     "typecheck:web": "npm run build -w chat-crypto && npm run build -w chat-client && npm run typecheck -w web"
@@ -30,6 +30,7 @@
     "@cloudflare/vitest-pool-workers": "^0.23.0",
     "@vitest/runner": "~4.1.12",
     "@vitest/snapshot": "~4.1.12",
+    "esbuild": "0.28.1",
     "typescript": "^5.9.0",
     "vitest": "~4.1.12",
     "wrangler": "^4.170.0"
